@@ -77,10 +77,12 @@ def audit_dir(d: str, rng: np.random.Generator, samples: int, sheet: int):
     sizes = np.concatenate(sizes) if sizes else np.zeros((0, 2), np.int64)
     dh = np.concatenate(dh) if dh else np.zeros(0, np.uint64)
     owners = np.concatenate(owners) if owners else np.zeros((0, 2), np.int64)
+    ids = sorted(int(w) for w in workers_with_shards | workers_with_stats)
+    gaps = sorted(set(range(ids[-1] + 1)) - set(ids)) if ids else []  # workers that left nothing: crashed before writing
     out = {"dir": d, "shards": len(shards), "stats": stats, "indexed": len(sizes),
-           "missing_worker_stats": sorted(workers_with_shards - workers_with_stats), "sizes": sizes}
+           "missing_worker_stats": sorted(workers_with_shards - workers_with_stats), "silent_workers": gaps, "sizes": sizes}
     # integrity on random images
-    from PIL import Image
+    from PIL import Image, ImageOps
 
     from onboard_vlm.data.hashing import dhash
     from onboard_vlm.data.lmdb_io import VQARecord, open_readonly
@@ -91,8 +93,8 @@ def audit_dir(d: str, rng: np.random.Generator, samples: int, sheet: int):
         k, j = owners[i]
         with open_readonly(os.path.join(d, f"{shards[k]}.lmdb")).begin(write=False) as txn:
             b = txn.get(corpus_key(int(j)))
-        try:
-            img = Image.open(io.BytesIO(VQARecord.loads(b).image))
+        try:  # decoded as training decodes (EXIF orientation applied): the indexed size / dHash are of that image
+            img = ImageOps.exif_transpose(Image.open(io.BytesIO(VQARecord.loads(b).image)))
             img.load()
         except Exception:
             bad_decode += 1
@@ -172,7 +174,11 @@ def main() -> None:
             problems.append(f"{name}: builders wrote {stats['written']:,} images but the indices hold {indexed:,}")
         miss = [w for r in res for w in r["missing_worker_stats"]]
         if miss:
-            problems.append(f"{name}: workers {sorted(set(miss))} wrote shards but no statistics (crashed?)")
+            problems.append(f"{name}: workers {sorted(set(miss))} wrote shards but no statistics (crashed or killed)")
+        silent = [w for r in res for w in r["silent_workers"]]
+        if silent:
+            problems.append(f"{name}: workers {sorted(set(silent))} left neither shards nor statistics (crashed before writing; "
+                            "their share of the input was not read)")
         if exp and abs(stats["seen"] - exp) > 0.02 * exp:
             problems.append(f"{name}: {stats['seen']:,} images seen, release has {exp:,} ({100 * (stats['seen'] / exp - 1):+.1f}%)")
         if bad:
