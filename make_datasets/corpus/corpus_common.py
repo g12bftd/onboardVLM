@@ -100,7 +100,12 @@ class ShardedCorpusWriter:
         try:
             raw = bytes(data) if isinstance(data, (bytes, bytearray)) else None
             img = Image.open(io.BytesIO(raw)) if raw is not None else data
-            img = ImageOps.exif_transpose(img)
+            exif_ok = True
+            try:
+                img = ImageOps.exif_transpose(img)
+                ImageOps.exif_transpose(img)  # re-parse: some corrupt EXIF only fails the second time (it crashed dhash)
+            except Exception:  # unreadable metadata (corrupt EXIF in web images): pixels as decoded, see below
+                exif_ok = False
             img.load()
             w, h = img.size
         except Exception:
@@ -115,14 +120,20 @@ class ShardedCorpusWriter:
         if float(np.asarray(img.convert("L").resize((32, 32), Image.BILINEAR), dtype=np.float32).std()) < a.min_std:
             self.stats["near_uniform"] += 1
             return False
-        if raw is None:  # PIL input (video frames): encode once, fingerprint the bytes that are stored
-            raw, _ = encode_image(img.convert("RGB"), None, a.jpeg_quality)
-        sha = sha1_bytes(raw)
-        h64 = dhash(img)
-        if sha in self.block_sha or (not _degenerate(h64) and self.block_idx.contains(h64)):
-            self.stats["benchmark_dup"] += 1
+        try:
+            if raw is None:  # PIL input (video frames): encode once, fingerprint the bytes that are stored
+                raw, _ = encode_image(img.convert("RGB"), None, a.jpeg_quality)
+            sha = sha1_bytes(raw)
+            h64 = dhash(img)
+            if sha in self.block_sha or (not _degenerate(h64) and self.block_idx.contains(h64)):
+                self.stats["benchmark_dup"] += 1
+                return False
+            # broken metadata: store the decoded pixels re-encoded without it, so every decoder (training, Gemma's
+            # processor) sees exactly the image that was filtered, fingerprinted and indexed
+            enc, hw = encode_image(raw if exif_ok else img.convert("RGB"), a.max_side if a.max_side > 0 else None, a.jpeg_quality)
+        except Exception:  # one bad image never stops a worker: counted, skipped
+            self.stats["decode_error"] += 1
             return False
-        enc, hw = encode_image(raw, a.max_side if a.max_side > 0 else None, a.jpeg_quality)
         if self.writer is None or len(self.writer) >= a.shard_size:
             self._rotate()
         rec = VQARecord(sample_id=f"{a.name}/{key}", dataset=a.name, split="train", image=enc, meta=dict(meta or {}))

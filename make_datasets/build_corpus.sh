@@ -11,6 +11,8 @@
 # Usage:  source scripts/paths.sh && bash make_datasets/build_corpus.sh [step...]
 #         (or RAW_ROOT=... LMDB_ROOT=... CORPUS_ROOT=... EVAL_ROOT=... WORKERS=32 bash make_datasets/build_corpus.sh [step...])
 #         Finished sources are skipped (<source>/.done); an unfinished one is rebuilt from an empty directory.
+#         RESUME_WORKERS="19 40 45" (with the original WORKERS) re-runs only those builder workers into the existing
+#         directory, e.g. after some crashed (scripts/inspect_corpus.py names them); the others' shards are kept.
 #         (steps: blocklist text_rich openimages sa1b imagenet1k cc12m ego4d epic_kitchens finalize; default all;
 #          imagenet21k is an optional alternative to imagenet1k: OBJECTS_SOURCE=imagenet21k)
 # The benchmark LMDBs ($LMDB_ROOT, make_datasets/build_all_lmdb.sh) and the evaluation image sets ($EVAL_ROOT,
@@ -30,8 +32,19 @@ declare -A CAULDRON_CAP=([plotqa]=50000 [dvqa]=50000 [figureqa]=50000 [ocrvqa]=5
 
 parallel() {  # parallel <n_workers> <builder.py> <args...>   (one process per worker slice)
   local n="$1"; shift
-  local pids=()
-  for ((i = 0; i < n; i++)); do
+  local pids=() ids=() out="" a prev=""
+  for a in "$@"; do [ "$prev" = --output_path ] && out="$a"; prev="$a"; done
+  if [ -n "${RESUME_WORKERS:-}" ]; then  # only these workers, into the existing output (the others finished)
+    read -r -a ids <<< "${RESUME_WORKERS//,/ }"
+    for i in "${ids[@]}"; do
+      [ "$i" -lt "$n" ] || { echo "RESUME_WORKERS: worker $i >= $n workers (WORKERS must equal the original build's)" >&2; exit 2; }
+      rm -rf "$out"/shard_"$(printf %03d "$i")"_* "$out"/stats_"$(printf %03d "$i")".json   # its own leftovers only (LMDB shards are directories)
+    done
+    echo "     resuming workers ${ids[*]} of $n into $out"
+  else
+    for ((i = 0; i < n; i++)); do ids+=("$i"); done
+  fi
+  for i in "${ids[@]}"; do
     python -u "$@" --worker_id "$i" --num_workers "$n" &
     pids+=($!)
   done
@@ -112,7 +125,9 @@ for s in "${STEPS[@]}"; do
   if [ -n "$out" ] && [ -f "$out/.done" ]; then
     echo "     $out already built (delete it to rebuild)"; continue
   fi
-  [ -n "$out" ] && rm -rf "$out"  # a source is always built into an empty directory (no stale shards)
+  if [ -n "$out" ] && [ -z "${RESUME_WORKERS:-}" ]; then
+    rm -rf "$out"  # a source is always built into an empty directory (no stale shards)
+  fi
   "step_$s"
   [ -n "$out" ] && touch "$out/.done"
   echo "<=== corpus step: $s done ($(date))"

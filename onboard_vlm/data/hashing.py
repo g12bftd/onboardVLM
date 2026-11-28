@@ -12,11 +12,20 @@ def sha1_bytes(b: bytes) -> str:
     return hashlib.sha1(b).hexdigest()
 
 
+def safe_exif_transpose(img: Image.Image) -> Image.Image:
+    """``ImageOps.exif_transpose``, or the image as stored when its EXIF block cannot be parsed (corrupt metadata
+    in web images raises inside Pillow; the pixels are fine)."""
+    try:
+        return ImageOps.exif_transpose(img)
+    except Exception:  # noqa: BLE001  (SyntaxError, struct / value errors from the TIFF parser)
+        return img
+
+
 def dhash(img: Image.Image | bytes, size: int = 8) -> int:
     """64-bit difference hash (robust to resizing / re-encoding / mild colour changes)."""
     if isinstance(img, (bytes, bytearray)):
         img = Image.open(io.BytesIO(img))
-    g = ImageOps.exif_transpose(img).convert("L").resize((size + 1, size), Image.BILINEAR)
+    g = safe_exif_transpose(img).convert("L").resize((size + 1, size), Image.BILINEAR)
     px = list(g.getdata())
     bits = 0
     for r in range(size):

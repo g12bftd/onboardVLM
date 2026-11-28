@@ -73,7 +73,9 @@ class VQARecord:
 
 def encode_image(src: str | bytes | Any, max_side: int | None = 2048, quality: int = 95) -> tuple[bytes, tuple[int, int]]:
     """Return (encoded bytes, (h, w) after EXIF transpose). Re-encodes only when downscaling."""
-    from PIL import Image, ImageOps
+    from PIL import Image
+
+    from onboard_vlm.data.hashing import safe_exif_transpose
 
     if isinstance(src, (bytes, bytearray)):
         raw = bytes(src)
@@ -85,7 +87,7 @@ def encode_image(src: str | bytes | Any, max_side: int | None = 2048, quality: i
     else:  # PIL image
         raw = None
         img = src
-    img = ImageOps.exif_transpose(img)
+    img = safe_exif_transpose(img)
     w, h = img.size
     if raw is not None and (max_side is None or max(w, h) <= max_side) and img.format in ("JPEG", "PNG"):
         return raw, (h, w)
@@ -106,11 +108,13 @@ def decode_image(b: bytes) -> torch.Tensor:
     data = torch.frombuffer(bytearray(b), dtype=torch.uint8)
     try:
         return tv_decode(data, mode=ImageReadMode.RGB, apply_exif_orientation=True)
-    except RuntimeError:  # formats torchvision cannot decode (e.g. some PNG palettes / WEBP builds)
+    except Exception:  # formats torchvision cannot decode (some PNG palettes / WEBP builds), unreadable metadata
         import numpy as np
-        from PIL import Image, ImageOps
+        from PIL import Image
 
-        img = ImageOps.exif_transpose(Image.open(io.BytesIO(b))).convert("RGB")
+        from onboard_vlm.data.hashing import safe_exif_transpose
+
+        img = safe_exif_transpose(Image.open(io.BytesIO(b))).convert("RGB")
         return torch.from_numpy(np.asarray(img).copy()).permute(2, 0, 1).contiguous()
 
 

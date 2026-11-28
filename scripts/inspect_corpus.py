@@ -88,28 +88,33 @@ def audit_dir(d: str, rng: np.random.Generator, samples: int, sheet: int):
     from onboard_vlm.data.lmdb_io import VQARecord, open_readonly
 
     pick = rng.choice(len(sizes), size=min(samples, len(sizes)), replace=False) if len(sizes) else np.zeros(0, int)
-    bad_decode, bad_size, far_hash, bad_any, thumbs = 0, 0, 0, 0, []
+    bad_decode, bad_size, far_hash, bad_any, thumbs, hash_notes = 0, 0, 0, 0, [], []
     for n, i in enumerate(pick):
         k, j = owners[i]
         with open_readonly(os.path.join(d, f"{shards[k]}.lmdb")).begin(write=False) as txn:
             b = txn.get(corpus_key(int(j)))
         try:  # decoded as training decodes (EXIF orientation applied): the indexed size / dHash are of that image
-            img = ImageOps.exif_transpose(Image.open(io.BytesIO(VQARecord.loads(b).image)))
+            rec = VQARecord.loads(b)
+            img = ImageOps.exif_transpose(Image.open(io.BytesIO(rec.image)))
             img.load()
         except Exception:
             bad_decode += 1
             bad_any += 1
             continue
         size_ok = (img.height, img.width) == tuple(int(x) for x in sizes[i])
-        hash_ok = int(popcount64(np.array([np.uint64(dhash(img)) ^ dh[i]]))[0]) <= 10  # re-encoding moves a few bits, not 10+
+        dist = int(popcount64(np.array([np.uint64(dhash(img)) ^ dh[i]]))[0])
+        hash_ok = dist <= 10  # downscaling + re-encoding moves a few bits; an unrelated image differs in ~32
+        if not hash_ok:
+            hash_notes.append(f"{rec.sample_id} ({dist} bits, {img.width}x{img.height})")
         bad_size += not size_ok
         far_hash += not hash_ok
-        bad_any += not (size_ok and hash_ok)
+        bad_any += not size_ok  # decode / size failures are integrity failures; isolated dHash drifts are reported
         if n < sheet:
             t = img.convert("RGB")
             t.thumbnail((160, 160))
             thumbs.append(t)
-    out.update(checked=len(pick), bad_decode=bad_decode, bad_size=bad_size, far_hash=far_hash, bad_any=bad_any, thumbs=thumbs)
+    out.update(checked=len(pick), bad_decode=bad_decode, bad_size=bad_size, far_hash=far_hash, bad_any=bad_any, thumbs=thumbs,
+               hash_notes=hash_notes)
     return out
 
 
@@ -182,7 +187,13 @@ def main() -> None:
         if exp and abs(stats["seen"] - exp) > 0.02 * exp:
             problems.append(f"{name}: {stats['seen']:,} images seen, release has {exp:,} ({100 * (stats['seen'] / exp - 1):+.1f}%)")
         if bad:
-            problems.append(f"{name}: {bad} of {checked} sampled images fail integrity (decode {integ[0]}, size {integ[1]}, hash {integ[2]})")
+            problems.append(f"{name}: {bad} of {checked} sampled images fail integrity (decode {integ[0]}, size {integ[1]})")
+        notes = [n for r in res for n in r["hash_notes"]]
+        if len(notes) > 0.01 * max(checked, 1):  # more than 1%: fingerprints and images do not belong together
+            problems.append(f"{name}: dHash far from the index on {len(notes)} of {checked} sampled images: {notes[:5]}")
+        elif notes:
+            print(f"  note: {name}: dHash drift on {len(notes)} of {checked} (size matches; look at them): {notes}")
+            lines.append(f"\nNote ({name}): dHash drift > 10 bits on {len(notes)} of {checked} sampled images (size matches): {notes}")
         if len(short) and short.min() < 224:
             problems.append(f"{name}: stored images with short side < 224 (min {short.min()})")
         contact_sheet([t for r in res for t in r["thumbs"]], os.path.join(a.out, "sheets", name.replace("/", "_") + ".jpg"))

@@ -604,3 +604,83 @@ def test_inspect_corpus_audits_a_built_source(tmp_path):
     (tmp_path / "empty").mkdir()
     r = subprocess.run([sys.executable, script, "--corpus_root", str(tmp_path / "empty"), "--out", str(tmp_path / "c")], capture_output=True, text=True)
     assert r.returncode == 1 and "nothing was checked" in r.stdout
+
+
+def _corrupt_exif_jpeg() -> bytes:
+    """A JPEG whose EXIF block is not a valid TIFF header: Pillow reads it once, raises on a second parse."""
+    import io
+
+    from PIL import Image
+
+    im = Image.fromarray(np.random.default_rng(0).integers(0, 255, (6, 8, 3), dtype=np.uint8)).resize((800, 600), Image.NEAREST)
+    buf = io.BytesIO()
+    exif = Image.Exif()
+    exif[0x0112] = 1
+    im.save(buf, "JPEG", quality=92, exif=exif)
+    b = bytearray(buf.getvalue())
+    i = b.find(b"Exif\x00\x00") + 6
+    b[i:i + 4] = b"XX\x00*"
+    return bytes(b)
+
+
+def test_corrupt_exif_never_stops_a_corpus_worker(tmp_path):
+    """CC12M holds images whose EXIF crashes Pillow's second parse (it killed 3 of 64 builder workers): fingerprinting,
+    encoding and decoding survive it, and the builder stores such an image re-encoded without the broken metadata."""
+    from onboard_vlm.data.corpus import ImageCorpusDataset
+    from onboard_vlm.data.hashing import dhash
+    from onboard_vlm.data.lmdb_io import decode_image, encode_image
+
+    bad = _corrupt_exif_jpeg()
+    assert dhash(bad) and encode_image(bad, 1536)[1] == (600, 800) and tuple(decode_image(bad).shape) == (3, 600, 800)
+    (tmp_path / "img").mkdir()
+    (tmp_path / "img" / "bad.jpg").write_bytes(bad)
+    _run("make_datasets/corpus/make_image_corpus.py", "--source", "folder", "--input_path", str(tmp_path / "img"), "--name", "cc12m",
+         "--output_path", str(tmp_path / "out"), "--worker_id", "0", "--num_workers", "1")
+    ds = ImageCorpusDataset(str(tmp_path / "out"), split="all")
+    assert len(ds) == 1 and b"Exif\x00\x00" not in ds.record(0).image and tuple(int(x) for x in ds.sizes[0]) == (600, 800)
+
+
+def test_corpus_build_resumes_only_the_missing_workers(tmp_path):
+    """RESUME_WORKERS re-runs the named builder workers into the existing source (their leftovers removed, the
+    others' shards kept): the result is the full build."""
+    import glob as _glob
+    import io
+    import shutil
+    import tarfile
+
+    from PIL import Image
+
+    raw = tmp_path / "raw" / "cc12m"
+    raw.mkdir(parents=True)
+    rng = np.random.default_rng(0)
+    for t in range(6):
+        with tarfile.open(raw / f"cc12m-train-{t:04d}.tar", "w") as tf:
+            for k in range(4):
+                buf = io.BytesIO()
+                Image.fromarray(rng.integers(0, 255, (6, 8, 3), dtype=np.uint8)).resize((640, 480), Image.NEAREST).save(buf, "JPEG")
+                ti = tarfile.TarInfo(f"{t:04d}{k:04d}.jpg")
+                ti.size = len(buf.getvalue())
+                tf.addfile(ti, io.BytesIO(buf.getvalue()))
+    corpus = tmp_path / "corpus"
+    corpus.mkdir()
+    (corpus / "eval_blocklist.json").write_text('{"sha1": [], "dhash": [], "benchmarks": [], "eval_sets": []}')
+    env = {**os.environ, "PYTHONPATH": ROOT, "RAW_ROOT": str(tmp_path / "raw"), "CORPUS_ROOT": str(corpus), "WORKERS": "3"}
+    sh = os.path.join(ROOT, "make_datasets", "build_corpus.sh")
+    assert subprocess.run(["bash", sh, "cc12m"], env=env, cwd=ROOT, capture_output=True).returncode == 0
+    index = lambda d: {os.path.basename(p): np.load(p)["sha1"].tolist() for p in _glob.glob(str(d / "shard_*.index.npz"))}  # noqa: E731
+    full = index(corpus / "cc12m")
+    for p in _glob.glob(str(corpus / "cc12m" / "shard_001_*")) + [str(corpus / "cc12m" / "stats_001.json"), str(corpus / "cc12m" / ".done")]:
+        shutil.rmtree(p) if os.path.isdir(p) else os.remove(p)
+    r = subprocess.run(["bash", sh, "cc12m"], env={**env, "RESUME_WORKERS": "1"}, cwd=ROOT, capture_output=True, text=True)
+    assert r.returncode == 0 and "resuming workers 1 of 3" in r.stdout, r.stdout[-2000:] + r.stderr[-2000:]
+    assert index(corpus / "cc12m") == full and (corpus / "cc12m" / ".done").exists()
+
+
+def test_lmms_summary_flags_partial_and_missing_benchmarks(tmp_path):
+    d = tmp_path / "eval" / "lmms" / "general" / "m"
+    d.mkdir(parents=True)
+    json.dump({"results": {"mme": {"mme_perception_score,none": 1480.0}, "seedbench": {"seed_image,none": 0.7}},
+               "n-samples": {"mme": {"original": 2374, "effective": 2374}, "seedbench": {"original": 17990, "effective": 400}}},
+              open(d / "x_results.json", "w"))
+    r = subprocess.run([sys.executable, os.path.join(ROOT, "scripts", "lmms_summary.py"), str(tmp_path)], capture_output=True, text=True)
+    assert r.returncode == 1 and "only 400 of 17,990" in r.stdout and "gqa: no result" in r.stdout and "74.0" in r.stdout
