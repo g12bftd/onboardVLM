@@ -33,3 +33,19 @@ def test_checkpointing_recomputes_and_keeps_the_gradients(kw):
 @pytest.mark.parametrize("exp", ["lit/base", "shrink/base"])
 def test_study_runs_checkpoint(exp):
     assert _compose([f"+experiment={exp}"]).student.grad_checkpointing is True
+
+
+def test_profile_train_step_runs_on_cpu(tmp_path):
+    """scripts/profile_train_step.py (the GPU throughput diagnosis) on the tiny teacher: padded and unpadded steps,
+    the same teacher tokens either way."""
+    import subprocess
+    import sys
+
+    root = __import__("os").path.dirname(__import__("os").path.dirname(__import__("os").path.abspath(__file__)))
+    out = subprocess.run([sys.executable, "scripts/profile_train_step.py", "--device", "cpu", "--experiment", "debug/dryrun_embedding",
+                          "--budget", "70", "--sizes", "2x24", "--steps", "1", "--warmup", "0", "--no-flops", "--",
+                          "student=gemma4_shrink", "layer_map=auto", f"output_root={tmp_path}"],
+                         cwd=root, capture_output=True, text=True, timeout=600)
+    assert out.returncode == 0, out.stdout[-2000:] + out.stderr[-2000:]
+    assert "padded (as trained)" in out.stdout and "no padding" in out.stdout and "cosine 1.000000" in out.stdout
+    assert "no padding: q" in out.stdout and "mask None" in out.stdout
