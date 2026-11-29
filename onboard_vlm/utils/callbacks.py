@@ -30,6 +30,11 @@ class PipelineLoggingCallback(pl.Callback):
         self.every_n_steps = max(1, int(every_n_steps))
         self._t_fit = self._t_window = 0.0
         self._images = 0
+        # where a training window's time goes: waiting for the next batch (data loading) and validation / exports,
+        # which are excluded from img/s; the rest is the training step itself
+        self._t_batch_end: float | None = None
+        self._wait = self._paused = 0.0
+        self._t_pause: float | None = None
         self.totals: dict[str, Any] = {"images": 0, "soft_tokens": 0, "images_by_budget": Counter(), "tokens_by_budget": Counter()}
 
     # -- fit ------------------------------------------------------------------------------
@@ -49,7 +54,19 @@ class PipelineLoggingCallback(pl.Callback):
         n = trainer.num_training_batches
         log.info("---- epoch %d started (%s batches/epoch)", trainer.current_epoch, n)
 
+    def on_train_batch_start(self, trainer: pl.Trainer, pl_module: pl.LightningModule, batch: Any, batch_idx: int) -> None:
+        other = take_pause(trainer)  # exports etc. since the last batch (other callbacks): not training time
+        self._paused += other
+        if self._t_batch_end is not None:  # from the end of the previous step to this batch: the data loader's share
+            self._wait += max(0.0, time.perf_counter() - self._t_batch_end - other)
+
     def on_train_batch_end(self, trainer: pl.Trainer, pl_module: pl.LightningModule, outputs: Any, batch: Any, batch_idx: int) -> None:
+        try:
+            self._report(trainer, batch)
+        finally:
+            self._t_batch_end = time.perf_counter()
+
+    def _report(self, trainer: pl.Trainer, batch: Any) -> None:
         try:
             self._images += len(batch)
             w = trainer.world_size
@@ -65,30 +82,37 @@ class PipelineLoggingCallback(pl.Callback):
         step = trainer.global_step
         if step == 0 or step % self.every_n_steps:
             return
-        dt = time.perf_counter() - self._t_window
+        dt = time.perf_counter() - self._t_window - self._paused  # training time only (validation / exports excluded)
         rate = self._images / dt if dt > 0 else 0.0
+        wait = 100.0 * self._wait / dt if dt > 0 else float("nan")
         total = trainer.estimated_stepping_batches
         elapsed = time.perf_counter() - self._t_fit
         eta = elapsed / step * (total - step) if step and isinstance(total, (int, float)) and total != float("inf") else float("nan")
         lr = trainer.optimizers[0].param_groups[0]["lr"] if trainer.optimizers else float("nan")
         log.info(
-            "step %d/%s | epoch %d | %s | lr %.3g | %.1f img/s | elapsed %s | ETA %s | %s",
-            step, total, trainer.current_epoch, fmt_metrics(trainer.callback_metrics, ["train/"]), lr, rate,
+            "step %d/%s | epoch %d | %s | lr %.3g | %.1f img/s per GPU (data wait %.0f%%) | elapsed %s | ETA %s | %s",
+            step, total, trainer.current_epoch, fmt_metrics(trainer.callback_metrics, ["train/"]), lr, rate, wait,
             _hms(elapsed), _hms(eta), memory_summary(),
         )
-        self._t_window, self._images = time.perf_counter(), 0
+        self._t_window, self._images, self._wait, self._paused = time.perf_counter(), 0, 0.0, 0.0
 
     def on_train_epoch_end(self, trainer: pl.Trainer, pl_module: pl.LightningModule) -> None:
         log.info("---- epoch %d finished | %s", trainer.current_epoch, fmt_metrics(trainer.callback_metrics, ["train/"]))
 
     # -- validation -------------------------------------------------------------------------
     def on_validation_start(self, trainer: pl.Trainer, pl_module: pl.LightningModule) -> None:
+        self._t_pause = time.perf_counter()
         if not trainer.sanity_checking:
             log.info("===> Validation (epoch %d, step %d)", trainer.current_epoch, trainer.global_step)
 
     def on_validation_end(self, trainer: pl.Trainer, pl_module: pl.LightningModule) -> None:
         tag = "sanity check" if trainer.sanity_checking else "validation"
-        log.info("<=== %s: %s", tag, fmt_metrics(trainer.callback_metrics, ["val"]))
+        took = time.perf_counter() - self._t_pause if self._t_pause is not None else float("nan")
+        log.info("<=== %s (%s): %s", tag, _hms(took), fmt_metrics(trainer.callback_metrics, ["val"]))
+        if self._t_pause is not None:
+            self._paused += took
+            self._t_pause = None
+        self._t_batch_end = None  # the next batch's wait is not data loading
 
     def on_test_start(self, trainer: pl.Trainer, pl_module: pl.LightningModule) -> None:
         log.info("===> Test (step %d)", trainer.global_step)
@@ -132,6 +156,15 @@ class PipelineLoggingCallback(pl.Callback):
         log.error("!!!! training stopped by %s: %s", type(exception).__name__, exception)
 
 
+def add_pause(trainer: pl.Trainer, seconds: float) -> None:
+    """Report time spent outside training steps (an export) so throughput and data-wait figures exclude it."""
+    trainer.__dict__["_ovlm_pause"] = trainer.__dict__.get("_ovlm_pause", 0.0) + float(seconds)
+
+
+def take_pause(trainer: pl.Trainer) -> float:
+    return float(trainer.__dict__.pop("_ovlm_pause", 0.0))
+
+
 def _hms(seconds: float) -> str:
     if seconds != seconds or seconds == float("inf"):  # NaN / inf
         return "?"
@@ -168,6 +201,13 @@ class TrajectoryCallback(pl.Callback):
             lg.log_metrics(self._progress(), step=trainer.global_step)
 
     def _export(self, trainer: pl.Trainer, pl_module: pl.LightningModule) -> None:
+        t0 = time.perf_counter()
+        try:
+            self._export_now(trainer, pl_module)
+        finally:
+            add_pause(trainer, time.perf_counter() - t0)
+
+    def _export_now(self, trainer: pl.Trainer, pl_module: pl.LightningModule) -> None:
         step = trainer.global_step
         if trainer.is_global_zero:
             d = os.path.join(self.dirpath, f"step_{step:08d}")

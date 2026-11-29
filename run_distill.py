@@ -12,6 +12,12 @@ logit_distillation. Every stage is logged in real time to stdout and <hydra run 
 from __future__ import annotations
 
 import os
+import warnings
+
+# Lightning recommends sync_dist=True for epoch-level metrics: ours are already summed over every rank
+# (BaseDistillTask._log_eval_totals, all_gather) and identical on all of them. The pytree notice is Lightning's own.
+warnings.filterwarnings("ignore", message=r".*sync_dist=True.*when logging on epoch level in distributed setting.*")
+warnings.filterwarnings("ignore", message=r".*isinstance\(treespec, LeafSpec\)` is deprecated.*")
 
 import hydra
 import pytorch_lightning as pl

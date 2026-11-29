@@ -7,3 +7,7 @@ input_name: full280
 train_budgets: [280]
 data_module:
   sampling: {mode: full}
+# Validated where it is trained (the 280-token budget): selection and the in-training curves. A 1120-token image is
+# 10,080 patches, so validating at {70, 280, 1120} costs ~9x more per image, and E1 measures every budget on every
+# trajectory export anyway (scripts/trajectory_eval.py --budgets 70,280,1120).
+val_budgets: [280]

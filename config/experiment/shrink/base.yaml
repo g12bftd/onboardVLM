@@ -22,9 +22,11 @@ student:
 task:
   optimizer: {weight_decay: 0.0}   # AdamW's decay pulls inherited teacher weights towards 0 even at zero loss: off in the simplest recipe
 data_module:
-  samples_per_epoch: 500000     # the full corpus (13.5M images): 5M images seen per run (per image: ~0.2-0.7 draws from web / objects / scenes, ~1.5 from PixMo-Docs and Cauldron)
+  samples_per_epoch: 100000     # the full corpus (13.5M images): 1M images seen per run, drawn by mixture weight (per image
+                                # ~0.05-0.13 draws from web / objects / scenes, ~0.3 from PixMo-Docs and Cauldron: nearly all
+                                # seen at most once). The trajectory exports show whether a run is still improving at 1M.
 trainer:
-  max_epochs: 10                # 10 x 500k = 5M image samples per run (equal for every run of the study)
+  max_epochs: 10                # 10 x 100k = 1M image samples per run (equal for every run of the study)
   val_check_interval: 0.5       # 20 validation points + step 0
 callbacks:
   trajectory:                   # student exports at fixed fractions of training -> scripts/trajectory_eval.py

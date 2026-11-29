@@ -26,7 +26,7 @@ images at 280 tokens, one MSE term), and measure everything over training time.
 
 Every run uses `+experiment=shrink/base`: the same recipe (`--input`, `--objective`, `--lr`; default the simplest:
 whole images at 280 tokens, one MSE term in the LM-input space, no mixup), corpus, schedule and compute (10 epochs x
-500k = 5M image samples). One factor changes per study. The identity anchor is `--study identity` (the same recipe
+100k = 1M image samples). One factor changes per study. The identity anchor is `--study identity` (the same recipe
 at 16 x 768).
 
 | study | configurations | question |
