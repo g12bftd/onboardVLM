@@ -16,7 +16,21 @@ outputs are what ``scripts/aggregate_results.py`` uses for bootstrap CIs and pai
 from __future__ import annotations
 
 
+def _output_path(argv: list[str]) -> str | None:
+    for i, a in enumerate(argv):
+        if a == "--output_path" and i + 1 < len(argv):
+            return argv[i + 1]
+        if a.startswith("--output_path="):
+            return a.split("=", 1)[1]
+    return None
+
+
 def main() -> None:
+    import glob
+    import os
+    import sys
+    import time
+
     from lmms_eval.__main__ import cli_evaluate
     from lmms_eval.models import MODEL_REGISTRY_V2
     from lmms_eval.models.registry_v2 import ModelManifest
@@ -24,7 +38,13 @@ def main() -> None:
     MODEL_REGISTRY_V2.register_manifest(
         ModelManifest(model_id="onboard_gemma4", simple_class_path="onboard_vlm.eval.lmms_eval_model.OnboardGemma4"), overwrite=True
     )
+    out, t0 = _output_path(sys.argv[1:]), time.time()
     cli_evaluate()
+    # lmms-eval logs an evaluation error and still exits 0: without a results file written by this run, fail
+    if out and "--tasks" in " ".join(sys.argv) and not any(p for p in sys.argv if p in ("list", "--help", "-h")):
+        new = [p for p in glob.glob(os.path.join(out, "**", "*_results.json"), recursive=True) if os.path.getmtime(p) >= t0 - 1]
+        if not new:
+            sys.exit(f"[run_lmms_eval] lmms-eval wrote no results under {out}: the evaluation failed (see the ERROR above)")
 
 
 if __name__ == "__main__":

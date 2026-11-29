@@ -60,6 +60,9 @@ if ! "$CONDA" config --show envs_dirs | grep -qF -- "- $ENVS_DIR"; then
 fi
 
 # ---- 3. create ----------------------------------------------------------------------------------------------------
+LMMS_CHECK='import lmms_eval, onboard_vlm.eval.lmms_eval_model
+from lmms_eval.evaluator import _enable_reentrant_filelocks
+_enable_reentrant_filelocks()'
 ready() { [ -x "$ENVS_DIR/$1/bin/python" ] && "$ENVS_DIR/$1/bin/python" -c 'import onboard_vlm' 2>/dev/null; }
 create() {  # create <name>: conda packages from the explicit spec, pip packages at the locked versions, this repo
   local p="$ENVS_DIR/$1"
@@ -72,12 +75,13 @@ create() {  # create <name>: conda packages from the explicit spec, pip packages
 for name in $ONLY; do
   case "$name" in onboardvlm|onboardvlm-lmms) ;; *) echo "unknown environment $name" >&2; exit 2 ;; esac
   if ready "$name"; then echo "[setup_envs] $name exists at $ENVS_DIR/$name"; else create "$name"; fi
-  # lmms-eval's Gemma 4 model imports librosa (its `audio` extra); the bridge import is the real test
-  if [ "$name" = onboardvlm-lmms ] && ! "$ENVS_DIR/$name/bin/python" -c 'import lmms_eval, onboard_vlm.eval.lmms_eval_model' 2>/dev/null; then
+  # lmms-eval's Gemma 4 model imports librosa (its `audio` extra), and its evaluator patches filelock through the
+  # private filelock._api (filelock >= 3.16; it fails at evaluation time, not at import): both are checked for real
+  if [ "$name" = onboardvlm-lmms ] && ! "$ENVS_DIR/$name/bin/python" -c "$LMMS_CHECK" 2>/dev/null; then
     pins="$(mktemp)"
     grep -iE '^(torch|torchvision|transformers|numpy)==' "$PIP_LOCK" > "$pins" || true
     echo "[setup_envs] lmms-eval[audio]==$LMMS_VERSION into $name, holding: $(tr '\n' ' ' < "$pins")"
-    "$ENVS_DIR/$name/bin/python" -m pip install "${PIP_INDEX[@]}" "lmms-eval[audio]==$LMMS_VERSION" -c "$pins"
+    "$ENVS_DIR/$name/bin/python" -m pip install "${PIP_INDEX[@]}" "lmms-eval[audio]==$LMMS_VERSION" "filelock>=3.16" -c "$pins"
     rm -f "$pins"
   fi
 done
@@ -98,8 +102,8 @@ for name in $ONLY; do
 done
 if [[ " $ONLY " == *" onboardvlm-lmms "* ]] && [ -n "${V[onboardvlm-lmms]:-}" ]; then
   # the import the general suite makes: lmms-eval's Gemma 4 model subclassed by our bridge
-  if out="$("$CONDA" run -n onboardvlm-lmms python -c "import lmms_eval, onboard_vlm.eval.lmms_eval_model" 2>&1)"; then
-    echo "  onboardvlm-lmms: lmms-eval bridge imports"
+  if out="$("$CONDA" run -n onboardvlm-lmms python -c "$LMMS_CHECK" 2>&1)"; then
+    echo "  onboardvlm-lmms: lmms-eval bridge imports, evaluator set-up runs"
   else
     echo "  !! onboardvlm-lmms cannot import the lmms-eval bridge: $(echo "$out" | tail -1)"; fail=1
   fi

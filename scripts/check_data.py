@@ -168,9 +168,11 @@ def readiness(lmdb_root: str, evals: str, corpus: str, raw: str, reg: dict, spec
 
     env = os.environ.get("ONBOARD_VLM_LMMS_ENV", "onboardvlm-lmms")
     py = os.environ.get("ONBOARD_VLM_LMMS_PYTHON") or conda_env_python(env) or ""
-    has_lmms = bool(py) and subprocess.run([py, "-c", "import lmms_eval"], capture_output=True).returncode == 0
+    check = ("import lmms_eval, onboard_vlm.eval.lmms_eval_model\nfrom lmms_eval.evaluator import _enable_reentrant_filelocks\n"
+             "_enable_reentrant_filelocks()")  # what an evaluation runs first (it needs filelock >= 3.16)
+    has_lmms = bool(py) and subprocess.run([py, "-c", check], capture_output=True, cwd=ROOT).returncode == 0
     ok(has_lmms, "general suite: lmms-eval environment", py if has_lmms else
-       f"conda env '{env}' {'cannot import lmms_eval' if py else 'not found'} (bash scripts/setup_envs.sh; or run with --evals e1,e2,e3)",
+       f"conda env '{env}' {'cannot set up an lmms-eval evaluation' if py else 'not found'} (bash scripts/setup_envs.sh --envs-dir <dir> repairs it)",
        optional=True)
     for x, what in ((e2, "E2 inputs"), (e3, "E3 benchmark LMDBs"), (has_lmms, "the lmms-eval env")):
         if not x:

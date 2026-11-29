@@ -162,10 +162,10 @@ def main() -> None:
             if done(marker):
                 n_done += 1
             else:
-                todo.append((target, name, cmd))
+                todo.append((target, name, cmd, marker))
     print(f"[trajectory_eval] {a.run_dir}: {len(todo)} evaluations to run, {n_done} already done, on {a.gpus} GPU(s)", flush=True)
     if a.dry_run:
-        for target, name, cmd in todo:
+        for target, name, cmd, _ in todo:
             print(f"  {os.path.basename(target)} {name}: {' '.join(cmd[2:])}")
         return
 
@@ -174,14 +174,18 @@ def main() -> None:
         gpus.put(g)
     failures: list[str] = []
 
-    def work(target: str, name: str, cmd: list[str]) -> None:
+    def work(target: str, name: str, cmd: list[str], marker: str) -> None:
         g = gpus.get()
         try:
-            logf = os.path.join(target, "eval", f"{name.replace('/', '_')}.log")
+            tag = f"{a.eval_tag}_" if a.eval_tag else ""  # cross-VLM evaluations keep their own logs
+            logf = os.path.join(target, "eval", f"{tag}{name.replace('/', '_')}.log")
             os.makedirs(os.path.dirname(logf), exist_ok=True)
             with open(logf, "w") as f:
                 rc = subprocess.run(cmd, cwd=ROOT, stdout=f, stderr=subprocess.STDOUT, env={**os.environ, "CUDA_VISIBLE_DEVICES": str(g)}).returncode
-            print(f"[trajectory_eval] {os.path.basename(target)} {name}: {'ok' if rc == 0 else f'FAILED (exit {rc}, see {logf})'}", flush=True)
+            if rc == 0 and not done(marker):  # exit 0 is not enough: the evaluation must have written its result
+                rc = -1
+            msg = "ok" if rc == 0 else (f"FAILED (exit 0 but no result {marker}; see {logf})" if rc == -1 else f"FAILED (exit {rc}, see {logf})")
+            print(f"[trajectory_eval] {os.path.basename(target)} {name}: {msg}", flush=True)
             if rc:
                 failures.append(f"{target} {name}")
         finally:

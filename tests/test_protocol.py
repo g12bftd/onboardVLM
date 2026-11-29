@@ -684,3 +684,15 @@ def test_lmms_summary_flags_partial_and_missing_benchmarks(tmp_path):
               open(d / "x_results.json", "w"))
     r = subprocess.run([sys.executable, os.path.join(ROOT, "scripts", "lmms_summary.py"), str(tmp_path)], capture_output=True, text=True)
     assert r.returncode == 1 and "only 400 of 17,990" in r.stdout and "gqa: no result" in r.stdout and "74.0" in r.stdout
+
+
+def test_trajectory_eval_fails_an_evaluation_that_exits_0_without_its_result(tmp_path):
+    """lmms-eval logs an evaluation error and exits 0 (a missing filelock._api failed every teacher job this way):
+    an evaluation counts as done only when its result file exists."""
+    fake = tmp_path / "fake_python"
+    fake.write_text("#!/bin/sh\necho 'ERROR | Error during evaluation: No module named filelock._api'\nexit 0\n")
+    fake.chmod(0o755)
+    r = subprocess.run([sys.executable, os.path.join(ROOT, "scripts", "trajectory_eval.py"), "--run_dir", str(tmp_path / "t"), "--teacher",
+                        "--evals", "lmms", "--lmms_python", str(fake), "--gpus", "2"], capture_output=True, text=True, cwd=ROOT)
+    assert r.returncode != 0 and "FAILED (exit 0 but no result" in r.stdout
+    assert (tmp_path / "t" / "eval" / "lmms_general.log").exists()
