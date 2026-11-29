@@ -45,6 +45,13 @@ class OnboardGemma4(_LmmsGemma4):
             rev = resolve_revision(pretrained, revision)
             log.info("===> lmms-eval: original Gemma 4 %s@%s", pretrained, rev[:7])
             pretrained = snapshot_download(pretrained, revision=rev)
+        # one GPU per process: lmms-eval's default device_map="auto" splits Gemma 4 over every visible GPU, and
+        # transformers' Gemma 4 image path then mixes devices (vision features on cuda:1, embed_vision on cuda:0).
+        # E2B / E4B fit on one GH200. Several GPUs are used by data parallelism instead (run_lmms_eval.py launches one
+        # process per GPU; lmms-eval then places each process on its own device). Pass device_map to override.
+        if "device_map" not in kwargs:
+            dev = str(kwargs.get("device", "cuda"))
+            kwargs["device_map"] = "cuda:0" if dev == "cuda" else dev
         super().__init__(pretrained=pretrained, **kwargs)
         self.student_dir = student_dir
         self.grafted = None

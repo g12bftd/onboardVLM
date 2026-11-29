@@ -171,7 +171,9 @@ resolution.
   \* scored by a GPT judge in lmms-eval: left out by default (`JUDGED=1` / `--judged` adds them); category means
   say which benchmarks they contain. Every other score is rule-based and deterministic.
 * lmms-eval 0.7.4, its own `gemma4` model subclassed (prompts, generation and scoring as published for Gemma 4),
-  280 soft tokens, greedy decoding; video (Video-MME, MVBench at 70 tokens per frame) with `VIDEO=1`.
+  280 soft tokens, greedy decoding; video (Video-MME, MVBench at 70 tokens per frame) with `VIDEO=1`. Data parallel
+  over every visible GPU (one process and one full copy of the VLM per GPU; greedy decoding, so the scores do not
+  depend on the number of processes up to batch-padding effects, and batch size 1 has none).
 * **Blind control**: the teacher with every image replaced by a grey image of the same size (`BLIND=1`). It
   measures what the language model answers without seeing. Two summaries per model:
   * retention `s / t` (student over teacher);
