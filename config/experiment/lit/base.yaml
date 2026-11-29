@@ -26,8 +26,12 @@ student:
   hidden_size: 768
   share_every: 1
   share_transform: none         # set with share_every > 1
+  grad_checkpointing: true      # activation checkpointing in every run: identical gradients, the student forward run twice.
+                                # Each output token is 3x3 patches of 16 px, so a 280-token image is a 2,520-patch sequence and
+                                # a batch (~33 images per GPU) is ~84k patches: 16 x 768 runs out of the 95 GB of a GH200 without
+                                # it. On for every size, so training time and device-hours compare across the grid.
 data_module:
-  samples_per_epoch: 500000     # the full corpus (13.5M images): 5M images seen per run, almost every image at most once
+  samples_per_epoch: 500000     # the full corpus (13.5M images): 5M images seen per run (per image: ~0.2-0.7 draws from web / objects / scenes, ~1.5 from PixMo-Docs and Cauldron)
   collator:
     mixup_alpha: 0.0            # 1.0 = Beyer et al.'s consistent mixup (lambda ~ U(0, 1)); a later step of the ladder
     mixup_prob: 1.0

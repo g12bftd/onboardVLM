@@ -27,5 +27,7 @@ ENTRY="$1"; shift
 case "$ENTRY" in run_distill.py) NT="${NTASKS:-4}" ;; *) NT="${NTASKS:-1}" ;; esac
 CPUS=$(( ${SLURM_CPUS_ON_NODE:-288} / NT ))
 export OMP_NUM_THREADS=$(( CPUS < 16 ? CPUS : 16 ))
+# every training batch has its own image shape: without expandable segments the CUDA caching allocator fragments
+export PYTORCH_CUDA_ALLOC_CONF="${PYTORCH_CUDA_ALLOC_CONF:-expandable_segments:True}"
 echo "job ${SLURM_JOB_ID:-?} on $(hostname): $ENTRY $* | $NT process(es), $CPUS CPUs each | commit $(git rev-parse --short HEAD 2>/dev/null || echo ?)"
 srun --ntasks="$NT" --ntasks-per-node="$NT" --cpus-per-task="$CPUS" --cpu-bind=none python -u "$ENTRY" "$@"

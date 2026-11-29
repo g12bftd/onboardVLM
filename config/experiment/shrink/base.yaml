@@ -14,10 +14,15 @@ defaults:
   - override /teacher: gemma4_e2b
   - override /student: gemma4_shrink
   - override /data_module: general_vision
+student:
+  grad_checkpointing: true      # activation checkpointing in every run: identical gradients, the student forward run twice.
+                                # Each output token is 3x3 patches of 16 px, so a 280-token image is a 2,520-patch sequence and
+                                # a batch (~33 images per GPU) is ~84k patches: 16 x 768 runs out of the 95 GB of a GH200 without
+                                # it. On for every size, so training time and device-hours compare across the grid.
 task:
   optimizer: {weight_decay: 0.0}   # AdamW's decay pulls inherited teacher weights towards 0 even at zero loss: off in the simplest recipe
 data_module:
-  samples_per_epoch: 500000     # the full corpus (13.5M images): 5M images seen per run, almost every image at most once
+  samples_per_epoch: 500000     # the full corpus (13.5M images): 5M images seen per run (per image: ~0.2-0.7 draws from web / objects / scenes, ~1.5 from PixMo-Docs and Cauldron)
 trainer:
   max_epochs: 10                # 10 x 500k = 5M image samples per run (equal for every run of the study)
   val_check_interval: 0.5       # 20 validation points + step 0
