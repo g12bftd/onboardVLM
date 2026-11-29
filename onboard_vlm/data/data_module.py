@@ -313,8 +313,12 @@ class DistillDataModule(pl.LightningDataModule):
                      p * n / max(len(d), 1), f"{len(d):,}")
         log.info("     mixture by group: %s", ", ".join(f"{k}={v:.3f}" for k, v in by_group.items()))
 
-    def _loader_kwargs(self) -> dict[str, Any]:
-        return dict(num_workers=self.num_workers, pin_memory=self.pin_memory, persistent_workers=self.num_workers > 0)
+    def _loader_kwargs(self, persistent: bool = True) -> dict[str, Any]:
+        """Training keeps its workers between epochs. Evaluation loaders (one per group and budget) start theirs for
+        each validation and stop them after: persistent, they kept ``num_workers`` idle processes per loader alive for
+        the whole run (5 x 8 x 4 GPUs = 160 on a node), each a copy-on-write fork of the training process, and the node
+        ran out of memory (kernel page reclaim at 100%, training stalls)."""
+        return dict(num_workers=self.num_workers, pin_memory=self.pin_memory, persistent_workers=persistent and self.num_workers > 0)
 
     def train_dataloader(self) -> DataLoader:
         if self.sampling:
@@ -356,7 +360,7 @@ class DistillDataModule(pl.LightningDataModule):
 
     def _eval_loaders(self, sets: dict[str, ConcatDataset], split: str) -> list[DataLoader]:
         if not self.evaluation:
-            return [DataLoader(d, batch_size=self.val_batch_size, shuffle=False, collate_fn=self.eval_collate, **self._loader_kwargs()) for d in sets.values()]
+            return [DataLoader(d, batch_size=self.val_batch_size, shuffle=False, collate_fn=self.eval_collate, **self._loader_kwargs(False)) for d in sets.values()]
         cfg = self.evaluation
         tokens = int(cfg.get("tokens_per_batch", 8960))
         domain = self.domain if cfg.get("filter_domain", True) else None
@@ -367,7 +371,7 @@ class DistillDataModule(pl.LightningDataModule):
                 sampler = ExactShapeBatchSampler(sizes, [b], tokens, shuffle=False, domain=domain, seed=self.seed)
                 if sampler.excluded.get(b):
                     log.info("     %s [%s] budget %d: %d images outside the input domain excluded", split, g, b, sampler.excluded[b])
-                loaders.append(DataLoader(ShapedDataset(d), batch_sampler=sampler, collate_fn=self.eval_collate, **self._loader_kwargs()))
+                loaders.append(DataLoader(ShapedDataset(d), batch_sampler=sampler, collate_fn=self.eval_collate, **self._loader_kwargs(False)))
         return loaders
 
     def val_dataloader(self) -> list[DataLoader]:

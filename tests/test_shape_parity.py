@@ -72,7 +72,8 @@ def test_teacher_intermediate_pooling_matches_gemma_pooler(tiny_teacher):
     pos = batch.teacher_inputs.pixel_position_ids
     h = torch.randn(pos.shape[0], pos.shape[1], D)
     pad = (pos == -1).all(-1)
-    ref, ref_mask = tiny_teacher.vision_tower.pooler._avg_pool_by_positions(h.masked_fill(pad[..., None], 0), pos, 70)
+    # the vision model pools to sequence length / 9 (the batch is padded to its largest image, not to the budget)
+    ref, ref_mask = tiny_teacher.vision_tower.pooler._avg_pool_by_positions(h.masked_fill(pad[..., None], 0), pos, pos.shape[1] // 9)
     mine, lengths = pool_patch_states(h, pos)
     assert lengths == batch.image_token_lengths
     assert torch.allclose(ref[ref_mask], mine, atol=1e-6)

@@ -499,7 +499,7 @@ def test_consistent_mixup_gives_teacher_and_student_the_same_pixels():
     mixed = DualViewCollator(train=True, crop_scale=(1.0, 1.0), seed=3, mixup_alpha=1.0, mixup_prob=1.0)(samples)
     assert not torch.allclose(plain.student_images, mixed.student_images)
     imgs = [mixed.student_images[i, :, :288, :384] for i in range(4)]
-    pv, _ = build_teacher_patches(imgs, max_patches=70 * 9)
+    pv, _ = build_teacher_patches(imgs)  # one shape per batch: no padding
     assert torch.equal(pv, mixed.teacher_inputs.pixel_values)  # identical pixels for both networks
     assert torch.allclose(mixed.student_images * 255, (mixed.student_images * 255).round(), atol=1e-3)  # 8-bit pixels
 

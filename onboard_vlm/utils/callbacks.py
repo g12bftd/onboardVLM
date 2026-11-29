@@ -40,6 +40,8 @@ class PipelineLoggingCallback(pl.Callback):
     # -- fit ------------------------------------------------------------------------------
     def on_fit_start(self, trainer: pl.Trainer, pl_module: pl.LightningModule) -> None:
         self._t_fit = self._t_window = time.perf_counter()
+        self._wait = self._paused = 0.0  # a validation before fit (step 0 of the curves) is not in this window
+        self._t_batch_end = self._t_pause = None
         log.info("===> Training: %s", type(pl_module).__name__)
         student = getattr(pl_module, "student", None)
         if student is not None:
@@ -85,14 +87,18 @@ class PipelineLoggingCallback(pl.Callback):
         dt = time.perf_counter() - self._t_window - self._paused  # training time only (validation / exports excluded)
         rate = self._images / dt if dt > 0 else 0.0
         wait = 100.0 * self._wait / dt if dt > 0 else float("nan")
+        # every GPU's data wait (a rank waiting for its batch stalls all of them at the gradient all-reduce, where the
+        # others count it as training time) and the node's available memory
+        waits = _gather_float(trainer, wait)
+        spread = f", per GPU {'/'.join(f'{w:.0f}' for w in waits)}%" if len(waits) > 1 else ""
         total = trainer.estimated_stepping_batches
         elapsed = time.perf_counter() - self._t_fit
         eta = elapsed / step * (total - step) if step and isinstance(total, (int, float)) and total != float("inf") else float("nan")
         lr = trainer.optimizers[0].param_groups[0]["lr"] if trainer.optimizers else float("nan")
         log.info(
-            "step %d/%s | epoch %d | %s | lr %.3g | %.1f img/s per GPU (data wait %.0f%%) | elapsed %s | ETA %s | %s",
-            step, total, trainer.current_epoch, fmt_metrics(trainer.callback_metrics, ["train/"]), lr, rate, wait,
-            _hms(elapsed), _hms(eta), memory_summary(),
+            "step %d/%s | epoch %d | %s | lr %.3g | %.1f img/s per GPU (data wait %.0f%%%s) | elapsed %s | ETA %s | %s | node %s",
+            step, total, trainer.current_epoch, fmt_metrics(trainer.callback_metrics, ["train/"]), lr, rate, wait, spread,
+            _hms(elapsed), _hms(eta), memory_summary(), _node_memory(),
         )
         self._t_window, self._images, self._wait, self._paused = time.perf_counter(), 0, 0.0, 0.0
 
@@ -154,6 +160,36 @@ class PipelineLoggingCallback(pl.Callback):
 
     def on_exception(self, trainer: pl.Trainer, pl_module: pl.LightningModule, exception: BaseException) -> None:
         log.error("!!!! training stopped by %s: %s", type(exception).__name__, exception)
+
+
+def _gather_float(trainer: pl.Trainer, value: float) -> list[float]:
+    """``value`` from every rank (a collective: every rank calls it at the same step), or ``[value]``."""
+    import torch
+
+    try:
+        import torch.distributed as dist
+
+        if trainer.world_size > 1 and dist.is_available() and dist.is_initialized():
+            t = torch.tensor([value], dtype=torch.float32, device=trainer.strategy.root_device)
+            out = [torch.zeros_like(t) for _ in range(trainer.world_size)]
+            dist.all_gather(out, t)
+            return [float(x) for x in out]
+    except Exception:  # noqa: BLE001 - diagnostics must never stop training
+        pass
+    return [value]
+
+
+def _node_memory() -> str:
+    """Available / total host memory of this node (/proc/meminfo)."""
+    try:
+        info = {}
+        with open("/proc/meminfo") as f:
+            for line in f:
+                k, v = line.split(":", 1)
+                info[k] = int(v.split()[0])
+        return f"{info['MemAvailable'] / 2**20:.0f} of {info['MemTotal'] / 2**20:.0f} GB free"
+    except Exception:  # noqa: BLE001
+        return "?"
 
 
 def add_pause(trainer: pl.Trainer, seconds: float) -> None:

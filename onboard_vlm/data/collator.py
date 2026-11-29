@@ -58,6 +58,8 @@ class DualViewCollator(_RngMixin):
         build_teacher_inputs: also emit Gemma patch inputs (disable when teacher features are cached).
         build_student_view: emit the dense student tensor (logit distillation feeds students through the grafted
             VLM's patch path instead, so it can be disabled there; ``student_images`` is then empty).
+        pad_to_budget: pad the teacher's patch sequence to ``budget x 9`` like Gemma's processor (default: to the
+            batch's largest image; the vision tower's tokens are identical, and shape-exact batches need no mask).
         text_builder: callable ``(samples, images_u8, budget) -> dict`` (logit distillation), e.g.
             :class:`onboard_vlm.data.prompts.Gemma4ChatInputs` with ``with_answer=True``.
         seed: base seed of the per-worker RNG.
@@ -77,6 +79,7 @@ class DualViewCollator(_RngMixin):
         seed: int = 0,
         mixup_alpha: float = 0.0,
         mixup_prob: float = 1.0,
+        pad_to_budget: bool = False,
     ):
         self.token_budgets = [token_budgets] if isinstance(token_budgets, int) else list(token_budgets)
         bad = set(self.token_budgets) - set(SUPPORTED_TOKEN_BUDGETS)
@@ -92,6 +95,7 @@ class DualViewCollator(_RngMixin):
         self.text_builder = text_builder
         self.seed = seed
         self.mixup_alpha, self.mixup_prob = float(mixup_alpha), float(mixup_prob)
+        self.pad_to_budget = bool(pad_to_budget)
 
     def _mixup(self, images: list[torch.Tensor], rng: random.Random) -> tuple[list[torch.Tensor], list[torch.Tensor]]:
         """Consistent mixup over a shape-exact batch (identical pixels for teacher and student)."""
@@ -153,7 +157,11 @@ class DualViewCollator(_RngMixin):
             student_images = student_images.new_zeros((len(images), 3, 0, 0))
         teacher_inputs = None
         if self.build_teacher_inputs:
-            max_patches = max(t.token_budget for t in transforms) * POOLING_KERNEL**2
+            # Padded to the batch's largest image, not to the budget (budget x 9, as Gemma's processor pads): in a
+            # shape-exact batch every image has the same patch count, so there is no padding and the vision tower's
+            # attention gets no mask (cuDNN / flash attention; ~2x faster attention). The tower pools 3x3 patches per
+            # token and strips padding, so its tokens are identical either way (scripts/profile_train_step.py: max |diff| 0).
+            max_patches = max(t.token_budget for t in transforms) * POOLING_KERNEL**2 if self.pad_to_budget else None
             pv, pos = build_teacher_patches(images, max_patches=max_patches)
             teacher_inputs = TeacherInputs(pv, pos, list(lengths))
 

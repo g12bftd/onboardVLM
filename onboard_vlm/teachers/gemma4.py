@@ -55,6 +55,17 @@ def resolve_revision(model_id: str, revision: str | None = None) -> str:
     return revision or SUPPORTED_TEACHERS[model_id]
 
 
+def _release_freed_memory() -> None:
+    """Hand memory freed by Python back to the OS (glibc keeps it otherwise). The language model of a vision-only
+    teacher is GBs that the process would keep, and every data-loader worker forked from it would inherit."""
+    try:
+        import ctypes
+
+        ctypes.CDLL("libc.so.6").malloc_trim(0)
+    except Exception:  # noqa: BLE001 - not glibc
+        pass
+
+
 def attn_for_config(config: Any, attn_implementation: Any) -> Any:
     """Per-sub-model attention: the requested one for the language model and the vision tower, ``eager`` for
     the audio tower when the checkpoint has one (transformers' ``Gemma4AudioModel`` rejects SDPA, so a single
@@ -160,6 +171,7 @@ class Gemma4Teacher(VisionTeacher, nn.Module):
             self.vlm = None
             del vlm  # keep only the vision tower + embed_vision; free the language model
             gc.collect()
+            _release_freed_memory()
         vc = self.config.vision_config
         self.hidden_size = int(vc.hidden_size)
         self.num_layers = int(vc.num_hidden_layers)
