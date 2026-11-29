@@ -164,7 +164,7 @@ current recipe itself (the same run name), so it is trained once and shared.
 | student | 8 layers × 768 from the teacher (every other layer kept, nothing else changed); the grid (step 3) covers the other sizes | no width-selection heuristic, no new parameters |
 | input | `input=full280`: each image whole, at Gemma 4's own processor geometry (native aspect ratio) and 280 tokens (Gemma 4's default) | exactly what the VLM sees: no crop, flip, aspect or budget sampling, no mixup |
 | objective | `objective=mse`: one MSE term on the output tokens where the LM reads them | "replicate the teacher's output tokens", nothing else |
-| data | the general corpus (`general_vision_lite`), 5M images seen | fixed for every step |
+| data | the full general corpus (`general_vision`, 13.5M images after de-duplication), 5M images seen: almost every image at most once, so repetition is not a hidden variable of a recipe without augmentation | fixed for every step |
 | optimisation | AdamW without weight decay (decay would pull the inherited weights towards 0 even at zero loss), 5% warmup, cosine decay, clip 1.0; learning rate chosen in step 2 | no regulariser; the one hyperparameter set before the ladder |
 
 Everything starts with **one teacher, E2B** (its VLM is the cheaper one to evaluate, and the vision tower is the

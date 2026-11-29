@@ -1,4 +1,6 @@
-# OVLM-GV-lite: the first shards of every OVLM-GV component (~2.3M images) for sweeps and ablations.
+# OVLM-GV-lite: the first shards of every OVLM-GV component, about 0.9M images with the builders' shard layout (shards
+# are per builder worker, <= 50k images each; the data module logs exact counts). For quick tests; the studies
+# (+experiment=lit/base, shrink/base) use the full corpus, where 5M images seen means almost no repetition.
 # Same mixture, filters, de-duplication, split definition and val / test sets as general_vision.yaml
 # (splits are content-hashed, so no lite training image is ever in the full corpus' val / test).
 defaults:

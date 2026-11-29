@@ -365,16 +365,22 @@ class ExactShapeBatchSampler(Sampler[list[tuple]]):
         self.tokens_per_batch, self.shuffle, self.seed, self.epoch = int(tokens_per_batch), shuffle, seed, 0
         self.num_replicas, self.rank = _dist_info(num_replicas, rank)
         self.drop_uneven = shuffle if drop_uneven is None else drop_uneven  # training needs equal #batches per rank
-        self.shapes: dict[int, list] = {}
+        # processor shape of every image per budget, computed once per distinct source size (10^7 images, few sizes);
+        # (-1, -1) marks an image outside the input domain
+        arr = np.asarray(sizes, dtype=np.int64).reshape(-1, 2)
+        uniq, inv = np.unique(arr, axis=0, return_inverse=True) if len(arr) else (np.zeros((0, 2), np.int64), np.zeros(0, np.int64))
+        inv = np.asarray(inv).reshape(-1)
+        self.shapes: dict[int, np.ndarray] = {}
         self.excluded: dict[int, int] = {}
         for b in self.budgets:
-            shp = [target_size(int(h), int(w), b) for h, w in sizes]
+            us = np.array([target_size(int(h), int(w), b) for h, w in uniq], dtype=np.int64).reshape(-1, 2)
             if domain is not None:
-                ok = [domain.contains(*s) for s in shp]
-                self.excluded[b] = len(ok) - sum(ok)
-                shp = [s if k else None for s, k in zip(shp, ok)]
+                ok = np.array([domain.contains(int(h), int(w)) for h, w in us], dtype=bool)
+                us[~ok] = -1
+            shp = us[inv]
+            self.excluded[b] = int((shp[:, 0] < 0).sum())
             self.shapes[b] = shp
-        self.n = len(sizes)
+        self.n = len(arr)
 
     def set_epoch(self, epoch: int) -> None:
         self.epoch = epoch
@@ -407,9 +413,9 @@ class ExactShapeBatchSampler(Sampler[list[tuple]]):
         for j, i in enumerate(items):
             i = int(i)
             b = self.budgets[assign[j]]
-            s = self.shapes[b][i]
-            if s is not None:
-                groups.setdefault((b, *s), []).append(i)
+            h, w = self.shapes[b][i]
+            if h >= 0:
+                groups.setdefault((b, int(h), int(w)), []).append(i)
         batches = []
         for (b, h, w), idx in sorted(groups.items()):
             if self.shuffle:

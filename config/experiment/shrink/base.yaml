@@ -13,9 +13,11 @@ defaults:
   - override /criterion: embedding_tokens
   - override /teacher: gemma4_e2b
   - override /student: gemma4_shrink
-  - override /data_module: general_vision_lite
+  - override /data_module: general_vision
 task:
   optimizer: {weight_decay: 0.0}   # AdamW's decay pulls inherited teacher weights towards 0 even at zero loss: off in the simplest recipe
+data_module:
+  samples_per_epoch: 500000     # the full corpus (13.5M images): 5M images seen per run, almost every image at most once
 trainer:
   max_epochs: 10                # 10 x 500k = 5M image samples per run (equal for every run of the study)
   val_check_interval: 0.5       # 20 validation points + step 0

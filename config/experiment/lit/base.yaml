@@ -20,13 +20,14 @@ defaults:
   - override /criterion: embedding_tokens
   - override /teacher: gemma4_e2b
   - override /student: gemma4_shrink
-  - override /data_module: general_vision_lite
+  - override /data_module: general_vision
 student:
   num_hidden_layers: 8
   hidden_size: 768
   share_every: 1
   share_transform: none         # set with share_every > 1
 data_module:
+  samples_per_epoch: 500000     # the full corpus (13.5M images): 5M images seen per run, almost every image at most once
   collator:
     mixup_alpha: 0.0            # 1.0 = Beyer et al.'s consistent mixup (lambda ~ U(0, 1)); a later step of the ladder
     mixup_prob: 1.0

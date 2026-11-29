@@ -21,11 +21,13 @@ def safe_exif_transpose(img: Image.Image) -> Image.Image:
         return img
 
 
-def dhash(img: Image.Image | bytes, size: int = 8) -> int:
-    """64-bit difference hash (robust to resizing / re-encoding / mild colour changes)."""
+def dhash(img: Image.Image | bytes, size: int = 8, transpose: bool = True) -> int:
+    """64-bit difference hash (robust to resizing / re-encoding / mild colour changes) of the image as displayed
+    (EXIF orientation applied). ``transpose=False`` for an image that is already transposed: a second transpose
+    rotates it again when a damaged EXIF block keeps its orientation tag."""
     if isinstance(img, (bytes, bytearray)):
         img = Image.open(io.BytesIO(img))
-    g = safe_exif_transpose(img).convert("L").resize((size + 1, size), Image.BILINEAR)
+    g = (safe_exif_transpose(img) if transpose else img).convert("L").resize((size + 1, size), Image.BILINEAR)
     px = list(g.getdata())
     bits = 0
     for r in range(size):

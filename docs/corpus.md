@@ -317,7 +317,7 @@ python -u run_distill.py -m +experiment=sweeps/corpus_mixture                   
 | ImageNet-21k as the objects source | `objects_source=imagenet21k data_module.mixture.objects=0.20 data_module.mixture.cc12m=0.25` (after `download:imagenet21k corpus:imagenet21k`) |
 | bigger val split | `corpus_split.val_fraction=0.005` |
 | re-draw the splits (variance across splits) | `corpus_split.split_seed=1` |
-| fewer images (fast sweeps) | `data_module=general_vision_lite` (~2.3M images, same splits) |
+| fewer images (quick tests) | `data_module=general_vision_lite`: the first shards of each source, about 0.9M images with the shard layout of the builders (the data module logs the exact count); same splits. The studies use the full corpus: at 5M images seen, the lite corpus repeats every image ~4x, which a recipe without augmentation would turn into a hidden variable |
 
 Adding a source takes three things: its directory, one entry in `sources.yaml`, and one YAML train
 entry with its weight.

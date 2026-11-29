@@ -72,18 +72,26 @@ class ShapedDataset(Dataset):
         return sample
 
 
-def dataset_sizes(ds: Dataset) -> list[tuple[int, int]]:
-    """Source ``(h, w)`` of every item (from dataset metadata; decodes an item only when missing)."""
+def dataset_sizes(ds: Dataset) -> "np.ndarray":
+    """Source ``(h, w)`` of every item as an int64 array ``[N, 2]``: the datasets' own size index when they have one
+    (corpus / LMDB metadata: no decoding, no per-item Python objects at 10^7 images), else decoded item by item."""
+    import numpy as np
+
     if isinstance(ds, ConcatDataset):
-        return [s for d in ds.datasets for s in dataset_sizes(d)]
+        parts = [dataset_sizes(d) for d in ds.datasets]
+        return np.concatenate(parts) if parts else np.zeros((0, 2), np.int64)
     sizes = getattr(ds, "sizes", None)
+    if sizes is not None and len(sizes) == len(ds) and all(s is not None for s in (sizes[:1] if len(sizes) else [])):
+        arr = np.asarray(sizes)
+        if arr.ndim == 2 and arr.shape[1] == 2 and arr.dtype != object:
+            return arr.astype(np.int64)
     out = []
     for i in range(len(ds)):
         s = sizes[i] if sizes is not None else None
         if s is None:
             s = tuple(ds[i]["image"].shape[-2:])
         out.append((int(s[0]), int(s[1])))
-    return out
+    return np.asarray(out, dtype=np.int64).reshape(-1, 2)
 
 
 def _describe(cfg: dict[str, Any]) -> str:

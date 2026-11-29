@@ -124,7 +124,7 @@ class ShardedCorpusWriter:
             if raw is None:  # PIL input (video frames): encode once, fingerprint the bytes that are stored
                 raw, _ = encode_image(img.convert("RGB"), None, a.jpeg_quality)
             sha = sha1_bytes(raw)
-            h64 = dhash(img)
+            h64 = dhash(img, transpose=False)  # img is already transposed above
             if sha in self.block_sha or (not _degenerate(h64) and self.block_idx.contains(h64)):
                 self.stats["benchmark_dup"] += 1
                 return False
