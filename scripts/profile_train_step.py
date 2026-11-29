@@ -89,13 +89,13 @@ def build(experiment: str, layers: int, width: int, overrides: list[str]):
     return cfg, task
 
 
-def make_batch(cfg, budget: int, source_hw: tuple[int, int], device: str):
+def make_batch(cfg, budget: int, source_hw: tuple[int, int], device: str, n: int | None = None):
     from onboard_vlm.data.collator import DualViewCollator
     from onboard_vlm.geometry import target_size
 
     h, w = target_size(*source_hw, budget)
     tokens = (h // 48) * (w // 48)
-    n = max(1, int(cfg.tokens_per_batch) // tokens)  # the samplers' rule (onboard_vlm/data/samplers.py)
+    n = n or max(1, int(cfg.tokens_per_batch) // tokens)  # the samplers' rule (onboard_vlm/data/samplers.py)
     g = torch.Generator().manual_seed(0)
     samples = [{"sample_id": str(i), "image": torch.randint(0, 256, (3, *source_hw), dtype=torch.uint8, generator=g),
                 "batch_spec": ("full", budget, h, w)} for i in range(n)]
@@ -139,6 +139,62 @@ def step_flops(task, batch, opt, params, device: str) -> float:
     with fc:
         train_step(task, batch, opt, params, Timer(False), device)
     return float(fc.get_total_flops())
+
+
+def time_steps(task, batch, opt, params, device: str, warmup: int, steps: int) -> list[float]:
+    """Mean milliseconds of [teacher fwd, student fwd + loss, backward, optimizer] over ``steps`` steps."""
+    for _ in range(warmup):
+        train_step(task, batch, opt, params, Timer(device == "cuda"), device)
+    parts = []
+    for _ in range(steps):
+        t = Timer(device == "cuda")
+        train_step(task, batch, opt, params, t, device)
+        parts.append(t.ms())
+    return [sum(p[i] for p in parts) / len(parts) for i in range(4)]
+
+
+def report(mean: list[float], n: float, flops: float) -> str:
+    total = sum(mean)
+    mem = torch.cuda.max_memory_allocated() / 2**30 if torch.cuda.is_available() else float("nan")
+    return (f"step {total:8.1f} ms = teacher fwd {mean[0]:.1f} + student fwd+loss {mean[1]:.1f} + backward {mean[2]:.1f} + "
+            f"optimizer {mean[3]:.1f} | {1000 * n / total:6.1f} img/s per GPU | {flops / total / 1e9:6.1f} TFLOP/s "
+            f"({flops / 1e12:.1f} TFLOP/step) | peak {mem:.1f} GB")
+
+
+def real_batches(args, cfg, task, opt, params, device: str) -> None:
+    """The training data module itself (corpus, sampler, collator, workers): the time waiting for each batch and
+    the GPU step on it, as in training but without Lightning / DDP."""
+    from collections import Counter
+
+    import hydra
+
+    t0 = time.perf_counter()
+    dm = hydra.utils.instantiate(cfg.data_module, _recursive_=False)
+    dm.setup("fit")
+    it = iter(dm.train_dataloader())
+    say(f"  real batches: data module ready in {time.perf_counter() - t0:.0f} s ({dm.num_workers} workers)")
+    waits, steps, imgs, shapes = [], [], 0, Counter()
+    for i in range(args.warmup + 1 + args.real):  # the first batch also starts the workers
+        t1 = time.perf_counter()
+        b = next(it)
+        wait = time.perf_counter() - t1
+        b = b.to(device)
+        t = Timer(device == "cuda")
+        train_step(task, b, opt, params, t, device)
+        ms = t.ms()
+        if i > args.warmup:
+            waits.append(1000 * wait)
+            steps.append(ms)
+            imgs += len(b)
+            ti = b.teacher_inputs
+            shapes[(len(b), tuple(ti.pixel_values.shape[1:2]), int((ti.pixel_position_ids != -1).all(-1).sum(1).max()))] += 1
+    mean = [sum(s[i] for s in steps) / len(steps) for i in range(4)]
+    w = sum(waits) / len(waits)
+    say(f"  real batches ({len(steps)}): data wait {w:.0f} ms per batch (max {max(waits):.0f}) + "
+        + report(mean, imgs / len(steps), float("nan")).replace("nan TFLOP/s (nan TFLOP/step) | ", "")
+        + f" | with the wait: {1000 * imgs / len(steps) / (sum(mean) + w):.1f} img/s per GPU")
+    say("  real batch (images, padded patches, valid patches): count  " + ", ".join(f"{k}: {v}" for k, v in shapes.most_common(8)))
+    del it, dm
 
 
 def sdpa_report(q, k, v, mask) -> None:
@@ -211,23 +267,16 @@ def profile_size(args, layers: int, width: int, device: str, first: bool) -> Non
         say(f"  teacher tokens padded vs unpadded: max |diff| {float((a - b).abs().max()):.3g}, cosine "
             f"{float(torch.nn.functional.cosine_similarity(a, b, dim=-1).min()):.6f} (min over tokens), shapes {tuple(a.shape)}")
         del out, a, b
-    for name, bt in variants:
+    small, _, _ = make_batch(cfg, args.budget, args.source, device, n=min(4, n))  # FLOPs scale with the batch size
+    small_variants = [small, trimmed(small)]
+    for (name, bt), sb in zip(variants, small_variants):
+        fl = step_flops(task, sb, opt, params, device) * n / len(sb) if args.flops else float("nan")
         if device == "cuda":
+            torch.cuda.synchronize()
             torch.cuda.reset_peak_memory_stats()
-        for _ in range(args.warmup):
-            train_step(task, bt, opt, params, Timer(device == "cuda"), device)
-        parts = []
-        for _ in range(args.steps):
-            t = Timer(device == "cuda")
-            train_step(task, bt, opt, params, t, device)
-            parts.append(t.ms())
-        mean = [sum(p[i] for p in parts) / len(parts) for i in range(4)]
-        total = sum(mean)
-        fl = step_flops(task, bt, opt, params, device) if args.flops else float("nan")
-        mem = torch.cuda.max_memory_allocated() / 2**30 if device == "cuda" else float("nan")
-        say(f"  {name:<20} step {total:8.1f} ms = teacher fwd {mean[0]:.1f} + student fwd+loss {mean[1]:.1f} + backward "
-            f"{mean[2]:.1f} + optimizer {mean[3]:.1f} | {1000 * n / total:6.1f} img/s per GPU | "
-            f"{fl / total / 1e9:6.1f} TFLOP/s ({fl / 1e12:.1f} TFLOP/step) | peak {mem:.1f} GB")
+        say(f"  {name:<20} " + report(time_steps(task, bt, opt, params, device, args.warmup, args.steps), n, fl))
+    if args.real:
+        real_batches(args, cfg, task, opt, params, device)
     if first and device == "cuda":
         ti = batch.teacher_inputs
         valid = (ti.pixel_position_ids != -1).all(-1)
@@ -284,6 +333,7 @@ def main() -> None:
     p.add_argument("--steps", type=int, default=5)
     p.add_argument("--warmup", type=int, default=2)
     p.add_argument("--device", default="cuda" if torch.cuda.is_available() else "cpu")
+    p.add_argument("--real", type=int, default=12, help="also time this many batches of the real training data (0 = off)")
     p.add_argument("--no-flops", dest="flops", action="store_false")
     p.add_argument("--no-kernels", dest="kernels", action="store_false")
     p.add_argument("overrides", nargs="*", help="Hydra overrides after --")
