@@ -76,12 +76,13 @@ for name in $ONLY; do
   case "$name" in onboardvlm|onboardvlm-lmms) ;; *) echo "unknown environment $name" >&2; exit 2 ;; esac
   if ready "$name"; then echo "[setup_envs] $name exists at $ENVS_DIR/$name"; else create "$name"; fi
   # lmms-eval's Gemma 4 model imports librosa (its `audio` extra), and its evaluator patches filelock through the
-  # private filelock._api (filelock >= 3.16; it fails at evaluation time, not at import): both are checked for real
+  # private filelock._api, which exists in filelock 3.16 to 4.2.x and is gone from 4.3.0 (it fails at evaluation time,
+  # not at import): both are checked for real
   if [ "$name" = onboardvlm-lmms ] && ! "$ENVS_DIR/$name/bin/python" -c "$LMMS_CHECK" 2>/dev/null; then
     pins="$(mktemp)"
     grep -iE '^(torch|torchvision|transformers|numpy)==' "$PIP_LOCK" > "$pins" || true
     echo "[setup_envs] lmms-eval[audio]==$LMMS_VERSION into $name, holding: $(tr '\n' ' ' < "$pins")"
-    "$ENVS_DIR/$name/bin/python" -m pip install "${PIP_INDEX[@]}" "lmms-eval[audio]==$LMMS_VERSION" "filelock>=3.16" -c "$pins"
+    "$ENVS_DIR/$name/bin/python" -m pip install "${PIP_INDEX[@]}" "lmms-eval[audio]==$LMMS_VERSION" "filelock>=3.16,<4.3" -c "$pins"
     rm -f "$pins"
   fi
 done
@@ -105,7 +106,8 @@ if [[ " $ONLY " == *" onboardvlm-lmms "* ]] && [ -n "${V[onboardvlm-lmms]:-}" ];
   if out="$("$CONDA" run -n onboardvlm-lmms python -c "$LMMS_CHECK" 2>&1)"; then
     echo "  onboardvlm-lmms: lmms-eval bridge imports, evaluator set-up runs"
   else
-    echo "  !! onboardvlm-lmms cannot import the lmms-eval bridge: $(echo "$out" | tail -1)"; fail=1
+    echo "  !! onboardvlm-lmms cannot set up an lmms-eval evaluation:"
+    echo "$out" | grep -v "conda.cli.main_run" | tail -6 | sed 's/^/     /'; fail=1
   fi
   if [ -n "${V[onboardvlm]:-}" ] && [ "${V[onboardvlm]}" != "${V[onboardvlm-lmms]}" ]; then
     echo "  !! torch / transformers differ (${V[onboardvlm]} vs ${V[onboardvlm-lmms]}): the general suite would not run the model as trained"; fail=1
