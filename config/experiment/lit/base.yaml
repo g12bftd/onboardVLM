@@ -42,6 +42,9 @@ task:
 trainer:
   max_epochs: 10                # 10 x 100k = 1M image samples per run (equal for every run of the study)
   val_check_interval: 0.5       # 20 validation points + step 0
+  devices: 1                    # one GPU per run, four runs per node (scripts/slurm/run_pack.sbatch): measured with
+  strategy: auto                # 16 x 768, DDP over a node's 4 GPUs gave 9.8 images/s per GPU (4.2-18, erratic), one GPU
+                                # a steady 18.4. A step is one GPU's batch (~8,960 soft tokens, ~33 images at 280).
 callbacks:
   trajectory:                   # student exports at fixed fractions of training -> scripts/trajectory_eval.py
     _target_: onboard_vlm.utils.callbacks.TrajectoryCallback

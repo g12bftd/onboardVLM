@@ -4,7 +4,9 @@
 #   sbatch --account=<project> --time=06:00:00 scripts/slurm/run.sbatch run_fidelity.py run_name=<name> student_dir=<export>
 #   ONBOARD_VLM_ENV=onboardvlm-lmms sbatch --account=<project> --time=00:30:00 scripts/slurm/run.sbatch run_lmms_eval.py --model onboard_gemma4 ...
 #     (lmms-eval lives in its own env; ONBOARD_VLM_ENV picks the env the job activates; it runs data parallel on all 4 GPUs)
-# run_distill.py runs one process per GPU (Lightning DDP over the node's 4 GPUs; one job per seed, no -m).
+# run_distill.py runs one process per GPU (Lightning DDP over the node's 4 GPUs; one job per seed, no -m), except the
+# controlled studies (+experiment=lit/... or shrink/...), which train on one GPU: four of them share a node through
+# scripts/slurm/run_pack.sbatch (submit_shrink_study.sh does this).
 # Every other entry point runs one process on one GPU (NTASKS=<n> to change). Submit from a shell where the
 # onboardvlm conda env is active (its installation is used here, as in prepare_data.sbatch).
 # Logs: $SLURM_LOG_DIR/<job-name>-<id>.out (pass --job-name=<name> to tell runs apart).
@@ -25,6 +27,7 @@ cd "$CODE"
 source scripts/paths.sh
 ENTRY="$1"; shift
 case "$ENTRY" in run_distill.py) NT="${NTASKS:-4}" ;; *) NT="${NTASKS:-1}" ;; esac
+case " $* " in *" +experiment=lit/"*|*" +experiment=shrink/"*) NT="${NTASKS:-1}" ;; esac  # study runs use one GPU (trainer.devices=1)
 CPUS=$(( ${SLURM_CPUS_ON_NODE:-288} / NT ))
 export OMP_NUM_THREADS=$(( CPUS < 16 ? CPUS : 16 ))
 # every training batch has its own image shape: without expandable segments the CUDA caching allocator fragments

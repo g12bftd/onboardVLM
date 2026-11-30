@@ -1,6 +1,7 @@
 #!/usr/bin/env bash
-# Submit a controlled study: one training job per (configuration, seed), each followed (afterok) by the evaluation of
-# its trajectory exports (scripts/trajectory_eval.py: E1 / E2 / E3 on every export, the full general suite on the
+# Submit a controlled study: one training run per (configuration, seed) on one GPU, four runs per node job
+# (scripts/slurm/run_pack.sbatch; the longest runs share a node), each run followed (afterok on its node job) by the
+# evaluation of its trajectory exports (scripts/trajectory_eval.py: E1 / E2 / E3 on every export, the full general suite on the
 # last), plus the teacher references (and the blind floor of the general suite) in every VLM involved.
 # Prints the plot and table commands at the end. The order of the studies: docs/methods.md ("Building up").
 #
@@ -33,7 +34,7 @@ set -euo pipefail
 : "${ONBOARD_VLM_ROOT:?run 'source scripts/paths.sh' first}"
 ACCOUNT="" STUDY="" SEEDS="0,1,2" TIME="24:00:00" EVAL_TIME="24:00:00" DRY="" LIST="" TEACHER_CFG="gemma4_e2b"
 LIT_STUDENT="8 768" LIT_OBJECTIVE="mse" LIT_INPUT="full280" LIT_LR="0.001" MD_SCALE="1.0" LMMS_STEPS="last" EVALS="e1,e2,e3,lmms"
-EVAL_VLMS="" ONLY="*" DEPTHS="2 4 8 12 16" WIDTHS="256 384 512 768"
+EVAL_VLMS="" ONLY="*" DEPTHS="2 4 8 12 16" WIDTHS="256 384 512 768" PER_NODE=4
 EXTRA=()
 while [ $# -gt 0 ]; do
   case "$1" in
@@ -54,6 +55,7 @@ while [ $# -gt 0 ]; do
     --md-scale) MD_SCALE="$2"; shift 2 ;;            # MD weight scale of the objective / multiplex studies (a decimal, e.g. 10.0)
     --evals) EVALS="$2"; shift 2 ;;                  # trajectory evaluations (drop lmms to skip the full general suite)
     --lmms-steps) LMMS_STEPS="$2"; shift 2 ;;        # exports that get the full general suite: last | first,last | all
+    --per-node) PER_NODE="$2"; shift 2 ;;            # training runs per node job, one per GPU (default 4)
     --list) LIST=1; DRY=1; shift ;;
     --dry-run) DRY=1; shift ;;
     --) shift; EXTRA=("$@"); break ;;
@@ -166,6 +168,52 @@ for v in "${!VLMS[@]}"; do  # teacher references (and the blind floor) in every 
       --teacher_config "$v" --evals "$EVALS" --gpus 4 >/dev/null
   fi
 done
+# training: every run on one GPU, up to $PER_NODE runs per node job (run_pack.sbatch), longest runs packed together
+PACK_DIR="${SLURM_LOG_DIR:-$OUT/slurm}/packs"
+declare -A TRAIN_JOB PACKED
+for jname in "${!QUEUED[@]}"; do  # runs inside queued / running pack jobs (their spec files list them)
+  case "$jname" in ovlm-pack-*) [ -f "$PACK_DIR/$jname.txt" ] && while read -r r _; do [ -n "$r" ] && PACKED[$r]="${QUEUED[$jname]}"; done < "$PACK_DIR/$jname.txt" ;; esac
+done
+cost_of() {  # relative cost of a run from its name (ms per step on one GH200: teacher ~260 + ~97 per 768-wide layer)
+  if [[ "$1" =~ _L([0-9]+)_D([0-9]+)_ ]]; then echo $(( 2600 + BASH_REMATCH[1] * BASH_REMATCH[2] * 970 / 768 )); else echo 99999; fi
+}
+TODO=()
+for c in "${CONFIGS[@]}"; do
+  NAME="${c%%|*}"; read -r -a OVR <<< "${c#*|}"
+  for s in ${SEEDS//,/ }; do
+    RUN="${NAME}_s${s}"
+    if [ -f "$OUT/students/$RUN/student.safetensors" ]; then
+      echo "  done     $RUN (trained)" >&2; TRAIN_JOB[$RUN]=""
+    elif [ -n "${PACKED[$RUN]:-}" ]; then
+      echo "  queued   $RUN (pack job ${PACKED[$RUN]})" >&2; TRAIN_JOB[$RUN]="${PACKED[$RUN]}"
+    elif [ -n "${QUEUED[$RUN]:-}" ]; then
+      echo "  queued   $RUN (job ${QUEUED[$RUN]})" >&2; TRAIN_JOB[$RUN]="${QUEUED[$RUN]}"
+    else
+      TODO+=("$(cost_of "$NAME")|$RUN|run_distill.py ${OVR[*]} seed=$s ${EXTRA[*]:-}")
+    fi
+  done
+done
+if [ ${#TODO[@]} -gt 0 ]; then
+  mapfile -t TODO < <(printf '%s\n' "${TODO[@]}" | sort -t'|' -k1,1nr)
+  STAMP="$(date +%y%m%d-%H%M%S)-$$"
+  [ -n "$DRY" ] || mkdir -p "$PACK_DIR"
+  for ((k = 0; k * PER_NODE < ${#TODO[@]}; k++)); do
+    PN="ovlm-pack-${STUDY}-${STAMP}-$k"; SPEC="$PACK_DIR/$PN.txt"; members=()
+    for ((j = k * PER_NODE; j < (k + 1) * PER_NODE && j < ${#TODO[@]}; j++)); do
+      IFS='|' read -r _ RUN CMD <<< "${TODO[$j]}"; members+=("$RUN")
+      [ -n "$DRY" ] || echo "$RUN $CMD" >> "$SPEC"
+    done
+    if [ -n "$DRY" ]; then
+      id="<$PN>"; echo "  submit   $PN ($TIME, ${#members[@]} runs, one per GPU): ${members[*]}" >&2
+    else
+      id=$(sbatch --parsable --account="$ACCOUNT" --time="$TIME" --job-name="$PN" --output="$SLURM_LOG_DIR/%x-%j.out" \
+        "$CODE/scripts/slurm/run_pack.sbatch" "$SPEC"); id="${id%%;*}"
+      echo "  submit   $PN -> job $id: ${members[*]} (logs: \$SLURM_LOG_DIR/<run>-$id.out)" >&2
+    fi
+    for r in "${members[@]}"; do TRAIN_JOB[$r]="$id"; done
+  done
+fi
+# evaluation of every run's trajectory, after its training
 patterns=()
 for c in "${CONFIGS[@]}"; do
   NAME="${c%%|*}"; read -r -a OVR <<< "${c#*|}"
@@ -173,11 +221,7 @@ for c in "${CONFIGS[@]}"; do
   patterns+=("$NAME")
   for s in ${SEEDS//,/ }; do
     RUN="${NAME}_s${s}"; TR="$OUT/trajectories/$RUN"
-    if [ -f "$OUT/students/$RUN/student.safetensors" ]; then
-      echo "  done     $RUN (trained)" >&2; train=""
-    else
-      train=$(sub "$RUN" "$TIME" "" run_distill.py "${OVR[@]}" seed="$s" "${EXTRA[@]}")
-    fi
+    train="${TRAIN_JOB[$RUN]:-}"
     n_steps=$(count "$TR" -maxdepth 1 -name 'step_*')
     for v in "${!VLMS[@]}"; do  # in its own VLM: E1 / E2 / E3 / suite; in another: E3 / suite (eval_vlm_<key>/)
       if [ "$v" = "$RT" ]; then ED="eval"; EV="$EVALS"; JN="eval-$RUN"; VA=()
