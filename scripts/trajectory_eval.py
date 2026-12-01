@@ -8,13 +8,17 @@ For each ``<run_dir>/step_<n>/`` (in step order), on fixed subsets so every poin
   CV-Bench (a seeded sample of ``e3_items`` questions each; ``--e3`` also accepts vizwiz_vqa, egoschema_subset);
 * lmms (opt-in, ``--evals ...,lmms``): the full general suite (``onboard_vlm/eval/suites.py``, Cambrian-1 protocol,
   lmms-eval, every item) on the exports of ``--lmms_steps`` (default: the first and the last, i.e. before and after
-  training), one job per category; with ``--teacher`` also the *blind* control (grey images).
+  training), one job per benchmark (a failing benchmark does not take others with it; long ones spread over the GPUs);
+  with ``--teacher`` also the *blind* control (grey images).
 
-Outputs go to ``<run_dir>/step_<n>/eval/{e1,e2,e3/<benchmark>,lmms/<category>}``; finished evaluations are skipped, so the
-script can be re-run. Jobs run in parallel, one per GPU. ``--teacher`` evaluates the original encoder once
-(E2, E3) into ``<run_dir>`` as the reference line of the plots.
+Outputs go to ``<run_dir>/step_<n>/eval/{e1,e2,e3/<benchmark>,lmms/<benchmark>}``; finished evaluations are skipped
+(a suite benchmark counts as done when any results file under ``eval/lmms`` has it, also from the earlier one-job-per-
+category layout), so the script can be re-run. Jobs run in parallel, one per GPU, over every ``--run_dir`` given.
+``--steps`` picks exports: ``first``, ``last`` (the latest so far, for a run still training), step numbers, or all.
+``--teacher`` evaluates the original encoder once (E2, E3) into ``<run_dir>`` as the reference line of the plots.
 
     python scripts/trajectory_eval.py --run_dir $ONBOARD_VLM_OUT/trajectories/<run_id> --gpus 4
+    python scripts/trajectory_eval.py --run_dir $ONBOARD_VLM_OUT/trajectories/lit_* --steps last --evals e1,e3 --gpus 4
     python scripts/trajectory_eval.py --run_dir $ONBOARD_VLM_OUT/trajectories/_teacher_e2b --teacher --gpus 4
 """
 
@@ -24,7 +28,6 @@ import argparse
 import glob
 import os
 import queue
-import re
 import subprocess
 import sys
 import threading
@@ -66,18 +69,15 @@ def jobs_for(target: str, student_dir: str | None, a) -> list[tuple[str, list[st
         from onboard_vlm.eval.suites import CATEGORIES, EXTRA, JUDGED
 
         model_args = f"pretrained={a.vlm_id},max_soft_tokens={a.lmms_budget}" + (f",student_dir={student_dir}" if student_dir else "")
+        tasks = [t for ts in {**CATEGORIES, **EXTRA}.values() for t in ts if (a.judged or t not in JUDGED) and t in a.lmms_tasks]
         for blind in ([False, True] if student_dir is None else [False]):
-            for cat, ts in {**CATEGORIES, **EXTRA}.items():
-                ts = [t for t in ts if a.judged or t not in JUDGED]
-                if not ts:
-                    continue
-                slug = re.sub(r"[^a-z0-9]+", "_", cat.lower()).strip("_")
-                d = os.path.join(out, "lmms_blind" if blind else "lmms", slug)
-                jobs.append((f"{'lmms_blind' if blind else 'lmms'}/{slug}",
+            sub = "lmms_blind" if blind else "lmms"
+            for t in tasks:  # one job per benchmark
+                jobs.append((f"{sub}/{t}",
                              [a.lmms_python, "-u", "run_lmms_eval.py", "--model", "onboard_gemma4",
-                              "--model_args", model_args + (",blind=True" if blind else ""), "--tasks", ",".join(ts),
-                              "--batch_size", "1", "--log_samples", "--output_path", d],
-                             os.path.join(d, "**", "*_results.json")))
+                              "--model_args", model_args + (",blind=True" if blind else ""), "--tasks", t,
+                              "--batch_size", "1", "--log_samples", "--output_path", os.path.join(out, sub, t)],
+                             ("task", os.path.join(out, sub), t)))
     return jobs
 
 
@@ -100,13 +100,47 @@ def lmms_python(explicit: str | None) -> str:
     return ""
 
 
-def done(marker: str) -> bool:
+def lmms_tasks_done(root: str) -> set[str]:
+    """Benchmarks with an lmms-eval result anywhere under ``root`` (one job per benchmark or per category)."""
+    import json
+
+    have: set[str] = set()
+    for path in glob.glob(os.path.join(root, "**", "*_results.json"), recursive=True):
+        try:
+            with open(path) as f:
+                have.update(json.load(f).get("results", {}))
+        except (OSError, ValueError):
+            continue
+    return have
+
+
+def done(marker) -> bool:
+    if isinstance(marker, tuple):  # ("task", lmms root, benchmark)
+        return marker[2] in lmms_tasks_done(marker[1])
     return bool(glob.glob(marker, recursive=True)) if "*" in marker else os.path.isfile(marker)
+
+
+def select_steps(steps: list[str], spec: str | None) -> list[str]:
+    """``--steps``: ``first``, ``last`` (the latest export so far), step numbers, comma-separated; ``None`` = all."""
+    if not spec:
+        return steps
+    out: set[str] = set()
+    for w in (x.strip() for x in spec.split(",")):
+        if w == "first" and steps:
+            out.add(steps[0])
+        elif w == "last" and steps:
+            out.add(steps[-1])
+        elif w.isdigit():
+            out.update(s for s in steps if int(os.path.basename(s)[5:]) == int(w))
+        elif w not in ("first", "last"):
+            sys.exit(f"--steps: unknown entry {w!r} (first | last | step numbers)")
+    return sorted(out)
 
 
 def main() -> None:
     p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    p.add_argument("--run_dir", required=True, help="<output_root>/trajectories/<run_id> (or a new directory with --teacher)")
+    p.add_argument("--run_dir", required=True, nargs="+",
+                   help="<output_root>/trajectories/<run_id> (several: their jobs share the GPUs; one new directory with --teacher)")
     p.add_argument("--teacher", dest="teacher_mode", action="store_true", help="evaluate the original Gemma 4 encoder once (reference lines)")
     p.add_argument("--evals", default="e1,e2,e3")
     p.add_argument("--gpus", type=int, default=1)
@@ -125,7 +159,8 @@ def main() -> None:
     p.add_argument("--lmms_python", default=None, help="python of the lmms-eval environment (default: the onboardvlm-lmms conda env)")
     p.add_argument("--judged", action="store_true", help="also the GPT-judged benchmarks of the suite (needs OPENAI_API_KEY)")
     p.add_argument("--bootstrap", type=int, default=2000)
-    p.add_argument("--steps", default=None, help="only these steps (comma-separated), e.g. 0,1000")
+    p.add_argument("--steps", default=None, help="only these exports: first, last (latest so far), step numbers; comma-separated")
+    p.add_argument("--lmms_tasks", default=None, help="only these suite benchmarks (comma-separated lmms-eval task names)")
     p.add_argument("--extra", nargs="*", default=[], help="Hydra overrides appended to every command (e.g. device=cpu)")
     p.add_argument("--dry_run", action="store_true")
     a = p.parse_args()
@@ -137,36 +172,50 @@ def main() -> None:
         a.lmms_python = a.lmms_python or "<lmms-eval python>"
     a.vlm_id = a.vlm_id or {"gemma4_e2b": "google/gemma-4-E2B-it", "gemma4_e4b": "google/gemma-4-E4B-it"}.get(a.teacher_config, "google/gemma-4-E2B-it")
 
+    sys.path.insert(0, ROOT)
+    from onboard_vlm.eval.suites import CATEGORIES, EXTRA
+
+    all_tasks = [t for ts in {**CATEGORIES, **EXTRA}.values() for t in ts]
+    a.lmms_tasks = set(a.lmms_tasks.split(",")) if a.lmms_tasks else set(all_tasks)
+    if a.lmms_tasks - set(all_tasks):
+        sys.exit(f"--lmms_tasks: unknown {sorted(a.lmms_tasks - set(all_tasks))}; known: {all_tasks}")
     if a.teacher_mode:
-        os.makedirs(a.run_dir, exist_ok=True)
+        if len(a.run_dir) != 1:
+            sys.exit("--teacher takes one --run_dir")
+        os.makedirs(a.run_dir[0], exist_ok=True)
         a.evals = ",".join(e for e in a.evals.split(",") if e != "e1")  # E1 of the teacher is 1 by definition
-        targets = [(a.run_dir, None)]
+        runs = [(a.run_dir[0], [(a.run_dir[0], None)])]
     else:
-        steps = sorted(glob.glob(os.path.join(a.run_dir, "step_*")))
-        if a.steps:
-            want = {int(s) for s in a.steps.split(",")}
-            steps = [s for s in steps if int(os.path.basename(s)[5:]) in want]
-        if not steps:
-            sys.exit(f"no step_* exports under {a.run_dir} (TrajectoryCallback)")
-        targets = [(s, s) for s in steps]
-    names = [os.path.basename(os.path.normpath(t)) for t, _ in targets]
-    if a.lmms_steps == "all":
-        a.lmms_tags = set(names)
-    else:
-        want = set(a.lmms_steps.split(","))
-        a.lmms_tags = {n for i, n in enumerate(names) if (i == 0 and "first" in want) or (i == len(names) - 1 and "last" in want)
-                       or n[5:].lstrip("0") in {w.lstrip("0") for w in want}}
-    todo, n_done = [], 0
-    for target, student in targets:
-        for name, cmd, marker in jobs_for(target, student, a):
-            if done(marker):
-                n_done += 1
+        runs = []
+        for rd in a.run_dir:
+            steps = select_steps(sorted(glob.glob(os.path.join(rd, "step_*"))), a.steps)
+            if steps:
+                runs.append((rd, [(s, s) for s in steps]))
             else:
-                todo.append((target, name, cmd, marker))
-    print(f"[trajectory_eval] {a.run_dir}: {len(todo)} evaluations to run, {n_done} already done, on {a.gpus} GPU(s)", flush=True)
+                print(f"[trajectory_eval] {rd}: no step_* exports{' matching --steps ' + a.steps if a.steps else ''}; skipped", flush=True)
+        if not runs:
+            sys.exit("no step_* exports under any --run_dir (TrajectoryCallback)")
+    todo, n_done = [], 0
+    for rd, targets in runs:
+        names = [os.path.basename(os.path.normpath(t)) for t, _ in targets]
+        if a.lmms_steps == "all":
+            a.lmms_tags = set(names)
+        else:
+            want = set(a.lmms_steps.split(","))
+            a.lmms_tags = {n for i, n in enumerate(names) if (i == 0 and "first" in want) or (i == len(names) - 1 and "last" in want)
+                           or n[5:].lstrip("0") in {w.lstrip("0") for w in want}}
+        n_todo = len(todo)
+        for target, student in targets:
+            for name, cmd, marker in jobs_for(target, student, a):
+                if done(marker):
+                    n_done += 1
+                else:
+                    todo.append((target, name, cmd, marker))
+        print(f"[trajectory_eval] {rd}: {len(todo) - n_todo} evaluations to run ({', '.join(names)})", flush=True)
+    print(f"[trajectory_eval] {len(todo)} evaluations to run, {n_done} already done, on {a.gpus} GPU(s)", flush=True)
     if a.dry_run:
         for target, name, cmd, _ in todo:
-            print(f"  {os.path.basename(target)} {name}: {' '.join(cmd[2:])}")
+            print(f"  {os.path.basename(os.path.dirname(os.path.normpath(target)))}/{os.path.basename(target)} {name}: {' '.join(cmd[2:])}")
         return
 
     gpus: queue.Queue[int] = queue.Queue()

@@ -695,4 +695,23 @@ def test_trajectory_eval_fails_an_evaluation_that_exits_0_without_its_result(tmp
     r = subprocess.run([sys.executable, os.path.join(ROOT, "scripts", "trajectory_eval.py"), "--run_dir", str(tmp_path / "t"), "--teacher",
                         "--evals", "lmms", "--lmms_python", str(fake), "--gpus", "2"], capture_output=True, text=True, cwd=ROOT)
     assert r.returncode != 0 and "FAILED (exit 0 but no result" in r.stdout
-    assert (tmp_path / "t" / "eval" / "lmms_general.log").exists()
+    assert (tmp_path / "t" / "eval" / "lmms_mme.log").exists() and (tmp_path / "t" / "eval" / "lmms_blind_gqa.log").exists()  # one job per benchmark
+
+
+def test_trajectory_eval_stages_runs_and_steps(tmp_path):
+    """--steps first,last over several runs (one GPU queue), and suite benchmarks already written per category count as done."""
+    for r in ("a", "b"):
+        for st in ("00000000", "00001000", "00002000"):
+            (tmp_path / r / f"step_{st}").mkdir(parents=True)
+    r = subprocess.run([sys.executable, os.path.join(ROOT, "scripts", "trajectory_eval.py"), "--run_dir", str(tmp_path / "a"), str(tmp_path / "b"),
+                        "--steps", "first,last", "--evals", "e1,e3", "--dry_run"], capture_output=True, text=True, cwd=ROOT, check=True)
+    jobs = [ln.split()[0:2] for ln in r.stdout.splitlines() if ln.startswith("  ")]
+    assert sorted({j[0] for j in jobs}) == ["a/step_00000000", "a/step_00002000", "b/step_00000000", "b/step_00002000"]
+    assert len(jobs) == 2 * 2 * 3  # E1 + 2 x E3 per export
+    t = tmp_path / "t" / "eval" / "lmms" / "general" / "x"
+    t.mkdir(parents=True)
+    (t / "r_results.json").write_text('{"results": {"mme": {}, "seedbench": {}, "gqa": {}}}')
+    r = subprocess.run([sys.executable, os.path.join(ROOT, "scripts", "trajectory_eval.py"), "--run_dir", str(tmp_path / "t"), "--teacher",
+                        "--evals", "lmms", "--lmms_python", sys.executable, "--dry_run"], capture_output=True, text=True, cwd=ROOT, check=True)
+    names = [ln.split()[1].rstrip(":") for ln in r.stdout.splitlines() if ln.startswith("  ")]
+    assert "lmms/mme" not in names and "lmms_blind/mme" in names and "lmms/scienceqa_img" in names

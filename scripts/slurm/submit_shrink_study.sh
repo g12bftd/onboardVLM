@@ -149,6 +149,19 @@ sub() {  # sub <job-name> <time> <dependency or ""> <args for run.sbatch...>; pr
   echo "$id"
 }
 count() { find "$@" 2>/dev/null | wc -l || true; }
+SUITE_N=17  # general-suite benchmarks without a GPT judge (onboard_vlm/eval/suites.py): 14 Cambrian-1 + POPE, MMStar, InfoVQA
+n_tasks() {  # benchmarks with an lmms-eval result under $1 (one job per benchmark, or the earlier one per category)
+  python3 - "$1" 2>/dev/null <<'PY' || echo 0
+import glob, json, os, sys
+have = set()
+for p in glob.glob(os.path.join(sys.argv[1], "**", "*_results.json"), recursive=True):
+    try:
+        have.update(json.load(open(p)).get("results", {}))
+    except Exception:
+        pass
+print(len(have))
+PY
+}
 has_lmms() { case ",$EVALS," in *,lmms,*) return 0 ;; *) return 1 ;; esac; }
 
 # VLMs everything is evaluated in: the run teachers' own, plus --eval-vlms
@@ -161,7 +174,7 @@ tdir() { echo "$OUT/trajectories/_teacher_${1#gemma4_}"; }
 echo "study '$STUDY': ${#CONFIGS[@]} configurations x seeds {$SEEDS}, evaluated in ${!VLMS[*]} (${DRY:+dry run, }outputs in $OUT)" >&2
 for v in "${!VLMS[@]}"; do  # teacher references (and the blind floor) in every VLM
   TD="$(tdir "$v")"
-  if [ -f "$TD/eval/e2/results.json" ] && [ -f "$TD/eval/e3/cvbench/metrics.json" ] && { ! has_lmms || [ "$(count "$TD/eval/lmms_blind" -name '*_results.json')" -ge 6 ]; }; then
+  if [ -f "$TD/eval/e2/results.json" ] && [ -f "$TD/eval/e3/cvbench/metrics.json" ] && { ! has_lmms || { [ "$(n_tasks "$TD/eval/lmms")" -ge "$SUITE_N" ] && [ "$(n_tasks "$TD/eval/lmms_blind")" -ge "$SUITE_N" ]; }; }; then
     echo "  done     teacher reference ($TD)" >&2
   else
     sub "ovlm-eval-teacher-${v#gemma4_}" "$EVAL_TIME" "" scripts/trajectory_eval.py --run_dir "$TD" --teacher \
@@ -229,8 +242,9 @@ for c in "${CONFIGS[@]}"; do
         VA=(--vlm_id "$(vlm_of "$v")" --eval_tag "vlm_$(key_of "$v")"); fi
       [ -n "$EV" ] || continue
       n_done=$(count "$TR" -path "*/$ED/e3/cvbench/metrics.json")
-      n_lmms=$(count "$TR" -path "*/$ED/lmms/*" -name '*_results.json')
-      if [ -z "$train" ] && [ "$n_steps" -gt 0 ] && [ "$n_done" -eq "$n_steps" ] && { ! has_lmms || [ "$n_lmms" -ge 6 ]; }; then
+      last="$(ls -d "$TR"/step_* 2>/dev/null | tail -1 || true)"
+      n_lmms=$([ -n "$last" ] && n_tasks "$last/$ED/lmms" || echo 0)
+      if [ -z "$train" ] && [ "$n_steps" -gt 0 ] && [ "$n_done" -eq "$n_steps" ] && { ! has_lmms || [ "$n_lmms" -ge "$SUITE_N" ]; }; then
         echo "  done     $JN ($n_steps checkpoints evaluated)" >&2
       else
         sub "$JN" "$EVAL_TIME" "$train" scripts/trajectory_eval.py --run_dir "$TR" --teacher_config "$RT" \
