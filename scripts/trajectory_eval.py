@@ -60,9 +60,10 @@ def jobs_for(target: str, student_dir: str | None, a) -> list[tuple[str, list[st
         for b in a.e3.split(","):
             d = os.path.join(out, "e3", b)
             stu = [f"student_dir={student_dir}"] if student_dir else []
+            sample = [] if b in a.e3_all else [f"++benchmark.dataset.sample={a.e3_items}"]  # --e3_all: every item
             jobs.append((f"e3/{b}", [sys.executable, "-u", "run_eval.py", f"benchmark={b}", f"run_name={run}/{tag}", *stu,
                                      f"output_dir={d}", f"hydra.run.dir={d}/hydra", "use_judge=false",
-                                     f"++benchmark.dataset.sample={a.e3_items}", f"vlm_id={a.vlm_id}", *a.extra],
+                                     *sample, f"vlm_id={a.vlm_id}", *a.extra],
                          os.path.join(d, "metrics.json")))
     if "lmms" in a.evals and (student_dir is None or tag in a.lmms_tags):
         sys.path.insert(0, ROOT)
@@ -153,7 +154,8 @@ def main() -> None:
     p.add_argument("--train_per_class", type=int, default=10)
     p.add_argument("--val_images", type=int, default=10000)
     p.add_argument("--e3", default=",".join(E3_BENCHMARKS))
-    p.add_argument("--e3_items", type=int, default=500)
+    p.add_argument("--e3_items", type=int, default=500, help="seeded sample of each --e3 benchmark (the curves' fixed subset)")
+    p.add_argument("--e3_all", default="", help="--e3 benchmarks evaluated on every item instead (e.g. vizwiz_vqa,wearvqa)")
     p.add_argument("--lmms_steps", default="first,last", help="exports that get the full general suite: first,last | all | step numbers")
     p.add_argument("--lmms_budget", type=int, default=280)
     p.add_argument("--lmms_python", default=None, help="python of the lmms-eval environment (default: the onboardvlm-lmms conda env)")
@@ -164,6 +166,9 @@ def main() -> None:
     p.add_argument("--extra", nargs="*", default=[], help="Hydra overrides appended to every command (e.g. device=cpu)")
     p.add_argument("--dry_run", action="store_true")
     a = p.parse_args()
+    a.e3_all = {b for b in a.e3_all.split(",") if b}
+    if a.e3_all - set(a.e3.split(",")):
+        sys.exit(f"--e3_all {sorted(a.e3_all - set(a.e3.split(',')))} not in --e3 {a.e3}")
     if "lmms" in a.evals:
         a.lmms_python = lmms_python(a.lmms_python)
         if not a.lmms_python and not a.dry_run:
