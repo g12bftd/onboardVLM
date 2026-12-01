@@ -30,6 +30,34 @@ def _output_path(argv: list[str]) -> str | None:
     return None
 
 
+def patch_doc_to_visual(task_cls) -> None:
+    """lmms-eval 0.7.4 bug: ``ConfigurableTask.doc_to_visual`` passes the task's ``lmms_eval_specific_kwargs`` when the
+    task's function has 2 parameters by ``inspect`` count, keyword-only ones included. ``mmmu_doc_to_visual(doc, *,
+    interleaved=False)`` is then called with 2 positional arguments and every MMMU evaluation fails (TypeError), for
+    any model. Count positional parameters only; everything else is unchanged."""
+    import inspect
+
+    if getattr(task_cls.doc_to_visual, "_onboard_patched", False):
+        return
+    orig = task_cls.doc_to_visual
+
+    def doc_to_visual(self, doc):
+        fn = self.config.doc_to_visual
+        if callable(fn) and not isinstance(fn, str):
+            try:
+                params = inspect.signature(fn).parameters.values()
+            except (TypeError, ValueError):
+                return orig(self, doc)
+            positional = [q for q in params if q.kind in (q.POSITIONAL_ONLY, q.POSITIONAL_OR_KEYWORD)]
+            if len(positional) == 2 and self.lmms_eval_specific_kwargs is not None:
+                return fn(doc, self.lmms_eval_specific_kwargs)
+            return fn(doc)
+        return orig(self, doc)
+
+    doc_to_visual._onboard_patched = True
+    task_cls.doc_to_visual = doc_to_visual
+
+
 def _gpus_visible() -> int:
     try:
         import torch
@@ -73,6 +101,9 @@ def main() -> None:
         sys.exit(subprocess.run(cmd).returncode)
 
     from lmms_eval.__main__ import cli_evaluate
+    from lmms_eval.api.task import ConfigurableTask
+
+    patch_doc_to_visual(ConfigurableTask)
     from lmms_eval.models import MODEL_REGISTRY_V2
     from lmms_eval.models.registry_v2 import ModelManifest
 

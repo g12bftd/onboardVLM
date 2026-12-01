@@ -37,3 +37,38 @@ def test_process_cap():
 
 def test_output_path():
     assert rle._output_path(ARGS) == "/x" and rle._output_path(["--output_path=/y"]) == "/y" and rle._output_path([]) is None
+
+
+def test_doc_to_visual_patch_keeps_keyword_only_parameters_out():
+    """lmms-eval 0.7.4 called mmmu_doc_to_visual(doc, *, interleaved=False) with 2 positional arguments."""
+
+    def mmmu_like(doc, *, interleaved=False):
+        return ["img", doc, interleaved]
+
+    def with_kwargs(doc, kw):
+        return ["img", doc, kw]
+
+    class Cfg:
+        doc_to_visual = None
+
+    class Task:  # the shape of lmms_eval.api.task.ConfigurableTask.doc_to_visual in 0.7.4
+        def __init__(self, fn, kw):
+            self.config, self.lmms_eval_specific_kwargs = Cfg(), kw
+            self.config.doc_to_visual = fn
+
+        def doc_to_visual(self, doc):
+            import inspect
+
+            fn = self.config.doc_to_visual
+            return fn(doc, self.lmms_eval_specific_kwargs) if self.lmms_eval_specific_kwargs is not None and len(inspect.signature(fn).parameters) == 2 else fn(doc)
+
+    kw = {"prompt_type": "format"}
+    try:
+        Task(mmmu_like, kw).doc_to_visual("d")
+        raise AssertionError("the unpatched behaviour should fail")
+    except TypeError:
+        pass
+    rle.patch_doc_to_visual(Task)
+    rle.patch_doc_to_visual(Task)  # idempotent
+    assert Task(mmmu_like, kw).doc_to_visual("d") == ["img", "d", False]
+    assert Task(with_kwargs, kw).doc_to_visual("d") == ["img", "d", kw]
