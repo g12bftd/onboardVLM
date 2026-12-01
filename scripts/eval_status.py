@@ -4,7 +4,8 @@
     python scripts/eval_status.py <run dirs> --steps all        # every export (default: the latest evaluated one)
 
 Columns: images seen; E1 fidelity (token cosine in the LM-input space, mean over the held-out sets, per budget; the
-lowest held-out set at 280); E3 mini-benchmarks (TextVQA VQA accuracy, CV-Bench accuracy, 500 seeded items each);
+lowest held-out set at 280); E3 mini-benchmarks (TextVQA VQA accuracy, CV-Bench accuracy, 500 seeded items each) and
+the application sets where evaluated (VizWiz-VQA val, EgoSchema subset, WearVQA*: answer-contained proxy, no judge);
 the general suite (lmms-eval, 0-100) where it exists. The teacher row is the reference (its E1 is 1 by definition).
 A run whose identity student (16 x 768) falls visibly below the teacher row points at the pipeline, not at size.
 """
@@ -20,7 +21,10 @@ import sys
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 sys.path.insert(0, ROOT)
 
-E3 = {"textvqa": "vqa_accuracy", "cvbench": "cv_bench_overall"}
+# (benchmark dir, metric, column): E3 mini-benchmarks and the application sets (run_eval.py, rule-based; WearVQA: the
+# deterministic "answer contained" proxy, its official metric needs an LLM judge)
+E3 = [("textvqa", "vqa_accuracy", "TextVQA"), ("cvbench", "cv_bench_overall", "CV-B"), ("vizwiz_vqa", "vqa_accuracy", "VizWiz"),
+      ("egoschema_subset", "accuracy", "EgoSch"), ("wearvqa", "proxy_contains", "WearVQA*")]
 
 
 def _mean(xs: list[float]) -> float | None:
@@ -38,7 +42,7 @@ def evals(d: str) -> dict:
         low = [(e["lm_cos"]["mean"], e["set"]) for e in sets if e["budget"] == 280 and isinstance(e.get("lm_cos"), dict)]
         if low:
             out["e1/min280"] = min(low)
-    for b, key in E3.items():
+    for b, key, _ in E3:
         p = os.path.join(d, "eval", "e3", b, "metrics.json")
         if os.path.isfile(p):
             v = json.load(open(p)).get(key)
@@ -62,7 +66,7 @@ def row(label: str, imgs, ev: dict) -> str:
     low = ev.get("e1/min280")
     lm = ev.get("lmms")
     return (f"{label:<34} {imgs:>9} {fmt(ev.get('e1/b70'))} {fmt(ev.get('e1/b280'))} {fmt(ev.get('e1/b1120'))} "
-            f"{(f'{low[0]:.4f} {low[1]}' if low else '-'):<26} {fmt(ev.get('e3/textvqa'), 7, 1)} {fmt(ev.get('e3/cvbench'), 7, 1)} "
+            f"{(f'{low[0]:.4f} {low[1]}' if low else '-'):<26} " + " ".join(fmt(ev.get(f"e3/{b}"), 9, 1) for b, _, _ in E3) + " "
             f"{(f'{lm[1]:.1f} ({lm[0]} tasks)' if lm and lm[1] is not None else (f'{lm[0]} tasks' if lm else '-')):>16}")
 
 
@@ -73,7 +77,7 @@ def main() -> None:
     p.add_argument("--steps", default="last", help="last (latest evaluated export) | all")
     a = p.parse_args()
     print(f"{'run / export':<34} {'images':>9} {'E1 b70':>7} {'E1 b280':>7} {'E1 1120':>7} {'E1 lowest set at 280':<26} "
-          f"{'TextVQA':>7} {'CV-B':>7} {'suite overall':>16}")
+          + " ".join(f"{c:>9}" for _, _, c in E3) + f" {'suite overall':>16}")
     if a.teacher_dir:
         print(row("teacher (reference)", "", {**evals(a.teacher_dir), "e1/b70": 1.0, "e1/b280": 1.0, "e1/b1120": 1.0}))
     for rd in a.run_dirs:
