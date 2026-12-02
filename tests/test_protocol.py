@@ -421,16 +421,17 @@ def test_plot_study_on_synthetic_runs(tmp_path):
                                 "train/total": 1 - v, "diag/grad_norm": 2 - v, "lr-AdamW/pg1": 1e-3})
             for step in (0, 200, 400):
                 d = tmp_path / "trajectories" / rid / f"step_{step:08d}"
-                (d / "eval" / "e3" / "cvbench").mkdir(parents=True)
+                (d / "eval" / "e3" / "textvqa_val" / "m").mkdir(parents=True)
                 (d / "eval" / "e1").mkdir()
                 json.dump({"step": step, "images_seen": step * 8}, open(d / "trajectory.json", "w"))
                 save_file({"w": torch.zeros(L, 4)}, str(d / "student.safetensors"))
                 v = 0.6 + L / 100 + step / 2000 + 0.002 * s
                 json.dump({"sets": [{"set": "coco", "group": "ood", "budget": 280, "lm_cos": {"mean": v}}]}, open(d / "eval" / "e1" / "summary.json", "w"))
-                json.dump({"cv_bench_overall": 0.3 + v / 2}, open(d / "eval" / "e3" / "cvbench" / "metrics.json", "w"))
-    teacher = tmp_path / "teacher" / "eval" / "e3" / "cvbench"
+                json.dump({"results": {"textvqa_val": {"exact_match,none": 0.3 + v / 2}}},
+                          open(d / "eval" / "e3" / "textvqa_val" / "m" / "x_results.json", "w"))  # lmms-eval's layout
+    teacher = tmp_path / "teacher" / "eval" / "e3" / "textvqa_val" / "m"
     teacher.mkdir(parents=True)
-    json.dump({"cv_bench_overall": 0.8}, open(teacher / "metrics.json", "w"))
+    json.dump({"results": {"textvqa_val": {"exact_match,none": 0.8}}}, open(teacher / "x_results.json", "w"))
     out = tmp_path / "plots"
     log = _run("scripts/plot_study.py", "--root", str(tmp_path), "--out", str(out), "--runs", "shrink_L*_D768_*",
                "--label", "{L} layers", "--order", "L", "--teacher_dir", str(tmp_path / "teacher"))

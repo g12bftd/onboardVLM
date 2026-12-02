@@ -66,8 +66,8 @@ NAMES = [  # experiment names of the studies -> label fields
                r"_x(?P<k>\d+)-(?P<tr>[a-z]+)$"),
 ]
 SEED = re.compile(r"_(?P<tag>s\d+(?:_i\d+_d\d+)?)$")
-E3 = {"textvqa": ("vqa_accuracy", "TextVQA val (VQA acc.)"), "cvbench": ("cv_bench_overall", "CV-Bench (overall)"),
-      "vizwiz_vqa": ("vqa_accuracy", "VizWiz val (VQA acc.)"), "egoschema_subset": ("accuracy", "EgoSchema subset (acc.)")}
+# E3: lmms-eval tasks on their fixed first-N subset (trajectory_eval.py --e3_items), lmms-eval's own scores (0-100)
+E3 = {"textvqa_val": "TextVQA val (lmms-eval, fixed subset)", "vizwiz_vqa_val": "VizWiz-VQA val (lmms-eval, fixed subset)"}
 LMMS = {"lmms/overall": "general suite: overall (16 benchmarks)", "lmms/General": "general suite: General",
         "lmms/Knowledge": "general suite: Knowledge", "lmms/OCR & Chart": "general suite: OCR & Chart",
         "lmms/Vision-Centric": "general suite: Vision-Centric", "lmms/Hallucination & vision-indispensable": "POPE + MMStar"}
@@ -142,13 +142,11 @@ def load_evals(d: str, e3_dir: str = "eval") -> dict:
                 for k, v in res.items():
                     if isinstance(v, dict) and "mean" in v:
                         out[f"e2/{task}/{k}"] = float(v["mean"])
-    for b, (key, _) in E3.items():
-        p = os.path.join(d, e3_dir, "e3", b, "metrics.json")
-        if os.path.isfile(p):
-            with open(p) as f:
-                v = json.load(f).get(key)
-            if isinstance(v, (int, float)):
-                out[f"e3/{b}"] = float(v)
+    e3 = os.path.join(d, e3_dir, "e3")
+    if os.path.isdir(e3):  # lmms-eval's own scores of the E3 tasks (0-100)
+        from onboard_vlm.eval.suites import headlines
+
+        out.update({f"e3/{t}": v for t, v in headlines(e3).items() if t in E3})
     lm = os.path.join(d, e3_dir, "lmms")
     if os.path.isdir(lm):  # the general suite (lmms-eval, 0-100): per task, per category and overall
         from onboard_vlm.eval.suites import headlines, summarize
@@ -552,7 +550,7 @@ def spearman(x: np.ndarray, y: np.ndarray) -> float:
 def fidelity_vs_downstream(path: str, runs: list[Run], fid_key: str, n_boot: int = 2000) -> None:
     import matplotlib.pyplot as plt
 
-    targets = [(f"e3/{b}", t) for b, (_, t) in E3.items()] + list(LMMS.items())
+    targets = [(f"e3/{b}", t) for b, t in E3.items()] + list(LMMS.items())
     have = [(k, t) for k, t in targets if sum(1 for r in runs for p in r.points if fid_key in p and k in p) >= 3]
     if not have:
         return
@@ -608,7 +606,7 @@ def main() -> None:
     print(f"[plot_study] {len(runs)} runs in {len(keys)} series: " + ", ".join(f"{k} ({len(groups[k])} seeds)" for k in keys))
     teacher = load_evals(a.teacher_dir) if a.teacher_dir else {}
     tref = (lambda k: teacher.get(k)) if teacher else None
-    E3_PANELS = present(runs, [(f"e3/{b}", t) for b, (_, t) in E3.items()], teacher)
+    E3_PANELS = present(runs, [(f"e3/{b}", t) for b, t in E3.items()], teacher)
     LMMS_PANELS = present(runs, list(LMMS.items()), teacher)
     fk = f"e1/ood/b{a.fidelity_budget}/lm_cos"
     heat = [("val/fid_lm_cos", "val LM-space cosine"), ("val/fid_lm_mse", "val LM-space MSE"), (fk, "held-out LM-space cosine"),

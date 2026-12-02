@@ -4,17 +4,20 @@ For each ``<run_dir>/step_<n>/`` (in step order), on fixed subsets so every poin
 
 * E1: fidelity on every held-out / corpus / target set (``max_images_per_set`` images each, a few budgets);
 * E2: ImageNet-1k k-NN and linear probes (``train_per_class`` per class, ``val_images`` val) and NYUv2 depth;
-* E3: downstream with the student grafted into Gemma 4, rule-based scores only (no LLM judge): TextVQA val and
-  VizWiz-VQA val (a seeded sample of ``e3_items`` questions each; ``--e3`` also accepts wearvqa); multiple-choice
-  benchmarks such as CV-Bench come from the general suite (lmms) only;
+* E3: downstream with the student grafted into Gemma 4, through lmms-eval (Gemma 4's own lmms-eval model: prompts,
+  generation and scoring), on a fixed subset: the first ``--e3_items`` questions (``--limit``) of ``--e3`` (default
+  TextVQA val and VizWiz-VQA val), the same questions for every model and export. 0 = every question;
+* apps (opt-in): application sets lmms-eval has no task for, with the in-house harness (``run_eval.py``, every item,
+  rule-based only): ``--apps`` (default WearVQA, whose deterministic "answer contained" proxy is all it reports
+  without an LLM judge). Kept apart from E3 and the suite;
 * lmms (opt-in, ``--evals ...,lmms``): the full general suite (``onboard_vlm/eval/suites.py``, Cambrian-1 protocol,
   lmms-eval, every item) on the exports of ``--lmms_steps`` (default: the first and the last, i.e. before and after
   training), one job per benchmark (a failing benchmark does not take others with it; long ones spread over the GPUs);
   with ``--teacher`` also the *blind* control (grey images).
 
-Outputs go to ``<run_dir>/step_<n>/eval/{e1,e2,e3/<benchmark>,lmms/<benchmark>}``; finished evaluations are skipped
-(a suite benchmark counts as done when any results file under ``eval/lmms`` has it, also from the earlier one-job-per-
-category layout), so the script can be re-run. Jobs run in parallel, one per GPU, over every ``--run_dir`` given.
+Outputs go to ``<run_dir>/step_<n>/eval/{e1,e2,e3/<task>,apps/<benchmark>,lmms/<task>}``; finished evaluations are
+skipped (an lmms-eval task counts as done when any results file under ``eval/e3`` or ``eval/lmms`` has it, also from the
+earlier one-job-per-category layout), so the script can be re-run. Jobs run in parallel, one per GPU, over every ``--run_dir`` given.
 ``--steps`` picks exports: ``first``, ``last`` (the latest so far, for a run still training), step numbers, or all.
 ``--teacher`` evaluates the original encoder once (E2, E3) into ``<run_dir>`` as the reference line of the plots.
 
@@ -38,7 +41,8 @@ ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 # open-ended short answers, where the in-house harness is checked (step 0 of the identity student = the teacher). Multiple-
 # choice benchmarks (CV-Bench, ...) come from lmms-eval's suite: Gemma 4 often reasons before the letter, which lmms-eval's
 # protocol handles (teacher CV-Bench 56 / 63) and the in-house one did not (first line only, short answers: ~32)
-E3_BENCHMARKS = ("textvqa", "vizwiz_vqa")
+E3_TASKS = ("textvqa_val", "vizwiz_vqa_val")  # lmms-eval tasks
+APPS = ("wearvqa",)  # in-house harness
 
 
 def jobs_for(target: str, student_dir: str | None, a) -> list[tuple[str, list[str], str]]:
@@ -61,20 +65,24 @@ def jobs_for(target: str, student_dir: str | None, a) -> list[tuple[str, list[st
                             f"imagenet.train_per_class={a.train_per_class}", f"imagenet.val_limit={a.val_images}",
                             f"output_dir={d}", f"hydra.run.dir={d}/hydra", f"bootstrap.n_boot={a.bootstrap}", *common],
                      os.path.join(d, "results.json")))
-    if "e3" in a.evals:
-        for b in a.e3.split(","):
-            d = os.path.join(out, "e3", b)
+    model_args = f"pretrained={a.vlm_id},max_soft_tokens={a.lmms_budget}" + (f",student_dir={student_dir}" if student_dir else "")
+    if "e3" in a.evals:  # lmms-eval on the first --e3_items questions: the same subset for every model and export
+        limit = ["--limit", str(a.e3_items)] if a.e3_items > 0 else []
+        for t in a.e3.split(","):
+            jobs.append((f"e3/{t}", [a.lmms_python, "-u", "run_lmms_eval.py", "--model", "onboard_gemma4", "--model_args", model_args,
+                                     "--tasks", t, *limit, "--batch_size", "1", "--log_samples", "--output_path", os.path.join(out, "e3", t)],
+                         ("task", os.path.join(out, "e3"), t)))
+    if "apps" in a.evals:  # in-house harness, every item, rule-based only
+        for b in a.apps.split(","):
+            d = os.path.join(out, "apps", b)
             stu = [f"student_dir={student_dir}"] if student_dir else []
-            sample = [] if b in a.e3_all else [f"++benchmark.dataset.sample={a.e3_items}"]  # --e3_all: every item
-            jobs.append((f"e3/{b}", [sys.executable, "-u", "run_eval.py", f"benchmark={b}", f"run_name={run}/{tag}", *stu,
-                                     f"output_dir={d}", f"hydra.run.dir={d}/hydra", "use_judge=false",
-                                     *sample, f"vlm_id={a.vlm_id}", *a.extra],
+            jobs.append((f"apps/{b}", [sys.executable, "-u", "run_eval.py", f"benchmark={b}", f"run_name={run}/{tag}", *stu,
+                                       f"output_dir={d}", f"hydra.run.dir={d}/hydra", "use_judge=false", f"vlm_id={a.vlm_id}", *a.extra],
                          os.path.join(d, "metrics.json")))
     if "lmms" in a.evals and (student_dir is None or tag in a.lmms_tags):
         sys.path.insert(0, ROOT)
         from onboard_vlm.eval.suites import CATEGORIES, EXTRA, JUDGED
 
-        model_args = f"pretrained={a.vlm_id},max_soft_tokens={a.lmms_budget}" + (f",student_dir={student_dir}" if student_dir else "")
         tasks = [t for ts in {**CATEGORIES, **EXTRA}.values() for t in ts if (a.judged or t not in JUDGED) and t in a.lmms_tasks]
         for blind in ([False, True] if student_dir is None else [False]):
             sub = "lmms_blind" if blind else "lmms"
@@ -158,10 +166,9 @@ def main() -> None:
     p.add_argument("--probes", default="imagenet,nyuv2")
     p.add_argument("--train_per_class", type=int, default=10)
     p.add_argument("--val_images", type=int, default=10000)
-    p.add_argument("--e3", default=",".join(E3_BENCHMARKS))
-    p.add_argument("--e3_items", type=int, default=500, help="seeded sample of each --e3 benchmark (the curves' fixed subset)")
-    p.add_argument("--e3_all", default="vizwiz_vqa,wearvqa",
-                   help="--e3 benchmarks evaluated on every item instead of the subset (default: VizWiz val, 4,319 questions, ~9 min)")
+    p.add_argument("--e3", default=",".join(E3_TASKS), help="lmms-eval tasks of E3")
+    p.add_argument("--e3_items", type=int, default=500, help="E3 on the first N questions of each task (lmms-eval --limit); 0 = all")
+    p.add_argument("--apps", default=",".join(APPS), help="in-house application benchmarks (--evals ...,apps)")
     p.add_argument("--lmms_steps", default="first,last", help="exports that get the full general suite: first,last | all | step numbers")
     p.add_argument("--lmms_budget", type=int, default=280)
     p.add_argument("--lmms_python", default=None, help="python of the lmms-eval environment (default: the onboardvlm-lmms conda env)")
@@ -175,12 +182,11 @@ def main() -> None:
     p.add_argument("--extra", nargs="*", default=[], help="Hydra overrides appended to every command (e.g. device=cpu)")
     p.add_argument("--dry_run", action="store_true")
     a = p.parse_args()
-    a.e3_all = {b for b in a.e3_all.split(",") if b} & set(a.e3.split(","))
-    if "lmms" in a.evals:
+    if "lmms" in a.evals or "e3" in a.evals:
         a.lmms_python = lmms_python(a.lmms_python)
         if not a.lmms_python and not a.dry_run:
             sys.exit("[trajectory_eval] lmms-eval not found: create the onboardvlm-lmms env (docs/setup_cscs.md), "
-                     "set ONBOARD_VLM_LMMS_PYTHON, or drop lmms from --evals")
+                     "set ONBOARD_VLM_LMMS_PYTHON, or drop e3 / lmms from --evals")
         a.lmms_python = a.lmms_python or "<lmms-eval python>"
     a.vlm_id = a.vlm_id or {"gemma4_e2b": "google/gemma-4-E2B-it", "gemma4_e4b": "google/gemma-4-E4B-it"}.get(a.teacher_config, "google/gemma-4-E2B-it")
 

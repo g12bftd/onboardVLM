@@ -166,7 +166,7 @@ resolution.
   | Knowledge | ScienceQA-IMG, MMMU val, MathVista testmini*, AI2D |
   | OCR & Chart | ChartQA (relaxed), OCRBench, TextVQA val, DocVQA val (ANLS) |
   | Vision-Centric | MMVP (pair accuracy), RealWorldQA, CV-Bench 2D, CV-Bench 3D |
-  | added | POPE (F1, object hallucination), MMStar (vision-indispensable by construction), InfoVQA val (ANLS) |
+  | added | POPE (F1, object hallucination), MMStar (vision-indispensable by construction), InfoVQA val (ANLS), VizWiz-VQA val (VQA accuracy; photos taken by blind users) |
 
   \* scored by a GPT judge in lmms-eval: left out by default (`JUDGED=1` / `--judged` adds them); category means
   say which benchmarks they contain. Every other score is rule-based and deterministic.
@@ -182,9 +182,11 @@ resolution.
 * Every number is the mean ± std over three training seeds. Paired student–teacher differences use the per-item
   scores (`--log_samples`; ANLS recomputed per item for DocVQA / InfoVQA) with the hierarchical seed × item
   bootstrap and McNemar for binary scores, Holm-corrected over the suite (§7).
-* Over training (`scripts/trajectory_eval.py`): TextVQA val and VizWiz-VQA val (500 seeded items each, open-ended
-  short answers, in-house harness) at every export; multiple-choice benchmarks (CV-Bench, ...) only through the suite,
-  whose answer extraction handles Gemma 4 reasoning before the letter;
+* One harness for every VLM-level score: lmms-eval with its own Gemma 4 model (prompts, generation, scoring). Over
+  training (`scripts/trajectory_eval.py`, E3): TextVQA val and VizWiz-VQA val on their first 500 questions (`--limit`,
+  the same questions for every model and export); the full suite on the final export (and step 0). The in-house
+  harness (`run_eval.py`) is used only for application sets without an lmms-eval task (WearVQA, `--evals apps`), and
+  reported apart;
   the full suite on the last export (`--lmms_steps`).
 * Application benchmarks stay available as a secondary check, not a selection criterion: VizWiz-VQA, WearVQA,
   EgoSchema (`run_eval.py benchmark=...`).

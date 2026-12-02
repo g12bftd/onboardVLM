@@ -30,7 +30,8 @@ CATEGORIES: dict[str, list[str]] = {
     "OCR & Chart": ["chartqa", "ocrbench", "textvqa_val", "docvqa_val"],
     "Vision-Centric": ["mmvp", "realworldqa", "cv_bench_2d", "cv_bench_3d"],
 }
-EXTRA: dict[str, list[str]] = {"Hallucination & vision-indispensable": ["pope", "mmstar"], "OCR (extra)": ["infovqa_val"]}
+EXTRA: dict[str, list[str]] = {"Hallucination & vision-indispensable": ["pope", "mmstar"], "OCR (extra)": ["infovqa_val"],
+                               "Assistive (extra)": ["vizwiz_vqa_val"]}  # VizWiz: questions from blind users' photos
 JUDGED = {"mmbench_en_dev", "mathvista_testmini", "hallusion_bench_image"}  # need an OpenAI key in lmms-eval 0.7.4
 
 # headline metric of each task in lmms-eval's results json ("<metric>,none"), and its scale to 0-100
@@ -38,7 +39,7 @@ HEADLINE: dict[str, tuple[str, float | None]] = {
     "mme": ("mme_perception_score", 1 / 20), "mmbench_en_dev": ("gpt_eval_score", None), "seedbench": ("seed_image", None),
     "gqa": ("exact_match", None), "scienceqa_img": ("exact_match", None), "mmmu_val": ("mmmu_acc", None),
     "mathvista_testmini": ("gpt_eval_score", None), "ai2d": ("exact_match", None), "chartqa": ("relaxed_overall", None),
-    "ocrbench": ("ocrbench_accuracy", None), "textvqa_val": ("exact_match", None), "docvqa_val": ("anls", None),
+    "ocrbench": ("ocrbench_accuracy", None), "textvqa_val": ("exact_match", None), "docvqa_val": ("anls", None), "vizwiz_vqa_val": ("exact_match", None),
     "mmvp": ("mmvp_pair_accuracy", None), "realworldqa": ("exact_match", None), "cv_bench_2d": ("cv_bench_acc", None),
     "cv_bench_3d": ("cv_bench_acc", None), "pope": ("pope_f1_score", None), "mmstar": ("average", None),
     "infovqa_val": ("anls", None), "hallusion_bench_image": ("aAcc", None),
