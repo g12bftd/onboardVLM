@@ -59,16 +59,17 @@ _LETTER_PATTERNS = [
 def parse_choice(text: str, choices: Sequence[str] | None = None, num_choices: int | None = None) -> int:
     """Map a generated answer to a choice index (``-1`` if unparseable).
 
-    Tries letter patterns first (start of answer, "answer is X", "(X)", isolated capital), then a
-    digit 0..n-1 / 1..n, then an exact / substring match against the option texts.
+    Tries letter patterns first (a letter at the start of the answer; else the last "answer is X", "(X)" or isolated
+    capital, so a model that reasons first is read by its conclusion), then the option's exact text, then a digit as
+    the option number (not when the options are numbers), then a unique option text inside the answer.
     """
     n = num_choices or (len(choices) if choices else 5)
     letters = "ABCDEFGHIJ"[:n]
     t = text.strip()
-    for pat in _LETTER_PATTERNS:
-        m = pat.search(t)
-        if m and m.group(1) in letters:
-            return letters.index(m.group(1))
+    for k, pat in enumerate(_LETTER_PATTERNS):  # a letter at the start; else the LAST stated choice (after any reasoning)
+        hits = [h for h in pat.findall(t) if h in letters]
+        if hits:
+            return letters.index(hits[0] if k == 0 else hits[-1])
     low = t.lower().strip(" .")
     if choices:  # the option's own text (before reading a digit as an index: "3" for options ["2", "3", ...] is "3")
         for i, c in enumerate(choices):

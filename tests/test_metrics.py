@@ -124,3 +124,12 @@ def test_rescore_rewrites_metrics_from_stored_predictions(tmp_path):
     m = rescore(str(d))
     assert m["cv_bench_overall"] == 1.0 and m["num_unparsed"] == 0 and m["image_token_budget"] == 280
     assert len((d / "scored.jsonl").read_text().splitlines()) == 3
+
+
+def test_parse_choice_reads_the_conclusion_of_a_reasoned_answer():
+    from onboard_vlm.eval.metrics.text import parse_choice
+
+    opts = ["2", "3", "4", "5"]
+    assert parse_choice("Based on the image, there are three cars, so (A) is wrong. The answer is (B).", opts) == 1
+    assert parse_choice("B. Three cars.", opts) == 1  # a letter at the start still wins
+    assert parse_choice("Based on the image provided, I will", opts) == -1  # cut off before the answer: unreadable
