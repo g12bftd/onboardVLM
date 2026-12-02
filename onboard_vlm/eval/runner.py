@@ -96,9 +96,26 @@ def run_benchmark(
                 records.append(rec)
                 fout.write(json.dumps(rec, default=str) + "\n")
 
+    meta = dict(image_token_budget=image_token_budget, video_token_budget=video_token_budget)
+    return _score_and_write(spec, records, out_dir, judge, model_name, meta)
+
+
+def rescore(out_dir: str, benchmark: str | None = None, judge: Any = None, model_name: str = "student") -> dict[str, Any]:
+    """Score the stored ``predictions.jsonl`` of an evaluation again (after a scoring fix), without generating: rewrites
+    ``metrics.json`` and ``scored.jsonl``, keeping the earlier metrics' run settings."""
+    old_path = os.path.join(out_dir, "metrics.json")
+    old = json.load(open(old_path)) if os.path.isfile(old_path) else {}
+    spec = BENCHMARKS[benchmark or old["benchmark"]]
+    with open(os.path.join(out_dir, "predictions.jsonl")) as f:
+        records = [json.loads(line) for line in f if line.strip()]
+    meta = {k: old[k] for k in ("image_token_budget", "video_token_budget", "input_domain") if k in old}
+    return _score_and_write(spec, records, out_dir, judge, model_name, meta)
+
+
+def _score_and_write(spec, records: list[dict[str, Any]], out_dir: str, judge: Any, model_name: str, meta: dict[str, Any]) -> dict[str, Any]:
     cached_judge = build_judge(judge, os.path.join(out_dir, "judge_cache.jsonl")) if spec.uses_judge else None
     metrics = spec.scorer(records, cached_judge) if spec.uses_judge else spec.scorer(records)
-    metrics.update(benchmark=spec.name, num_predictions=len(records), image_token_budget=image_token_budget, video_token_budget=video_token_budget)
+    metrics.update(benchmark=spec.name, num_predictions=len(records), **meta)
     if spec.export is not None:
         if spec.name == "egotextvqa":
             spec.export(records, out_dir, model_name)  # type: ignore[call-arg]

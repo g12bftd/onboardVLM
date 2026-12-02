@@ -69,14 +69,16 @@ def parse_choice(text: str, choices: Sequence[str] | None = None, num_choices: i
         m = pat.search(t)
         if m and m.group(1) in letters:
             return letters.index(m.group(1))
-    m = re.match(r"^\s*(\d)\b", t)
-    if m and int(m.group(1)) < n:
-        return int(m.group(1))
-    if choices:
-        low = t.lower().strip(" .")
+    low = t.lower().strip(" .")
+    if choices:  # the option's own text (before reading a digit as an index: "3" for options ["2", "3", ...] is "3")
         for i, c in enumerate(choices):
             if low == str(c).lower().strip(" ."):
                 return i
+    numeric = bool(choices) and all(re.fullmatch(r"\s*-?\d+(\.\d+)?\s*", str(c)) for c in choices)
+    m = re.match(r"^\s*(\d)\b", t)
+    if m and int(m.group(1)) < n and not numeric:  # a digit is an option number only when the options are not numbers
+        return int(m.group(1))
+    if choices:
         hits = [i for i, c in enumerate(choices) if str(c).lower().strip(" .") in low]
         if len(hits) == 1:
             return hits[0]

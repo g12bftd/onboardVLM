@@ -97,3 +97,30 @@ def test_cached_judge_resumes(tmp_path):
     assert J.CachedJudge(backend, path).judge(items)["q1"]["pred"] == "yes"
     J.CachedJudge(backend, path).judge(items)
     assert len(calls) == 1
+
+
+def test_parse_choice_numeric_options_are_matched_by_text():
+    """CV-Bench Count options are numbers: an answer "3" is the option "3", not option index 3."""
+    from onboard_vlm.eval.metrics.text import parse_choice
+
+    opts = ["2", "3", "4", "5"]
+    assert parse_choice("3", opts) == 1 and parse_choice("(B) 3", opts) == 1 and parse_choice("B", opts) == 1
+    assert parse_choice("0", ["0", "1", "2"]) == 0 and parse_choice("7", opts) == -1
+    assert parse_choice("2", ["left", "right", "up"]) == 2  # a digit is still an option number for text options
+    assert parse_choice("right", ["left", "right"]) == 1
+
+
+def test_rescore_rewrites_metrics_from_stored_predictions(tmp_path):
+    import json
+
+    from onboard_vlm.eval.runner import rescore
+
+    d = tmp_path / "cvbench"
+    d.mkdir()
+    recs = [{"sample_id": str(i), "prediction": p, "raw_prediction": p, "choices": ["2", "3", "4", "5"], "answer_index": 1,
+             "category": "Count", "meta": {"source": s}} for i, (p, s) in enumerate([("3", "ADE20K"), ("3", "COCO"), ("(B)", "Omni3D")])]
+    (d / "predictions.jsonl").write_text("\n".join(json.dumps(r) for r in recs) + "\n")
+    (d / "metrics.json").write_text(json.dumps({"benchmark": "cvbench", "image_token_budget": 280, "cv_bench_overall": 0.0}))
+    m = rescore(str(d))
+    assert m["cv_bench_overall"] == 1.0 and m["num_unparsed"] == 0 and m["image_token_budget"] == 280
+    assert len((d / "scored.jsonl").read_text().splitlines()) == 3
