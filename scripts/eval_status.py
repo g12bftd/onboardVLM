@@ -4,8 +4,8 @@
     python scripts/eval_status.py <run dirs> --steps all        # every export (default: the latest evaluated one)
 
 Columns: images seen; E1 fidelity (token cosine in the LM-input space, mean over the held-out sets, per budget; the
-lowest held-out set at 280); E3 mini-benchmarks (TextVQA VQA accuracy, CV-Bench accuracy, 500 seeded items each) and
-the application sets where evaluated (VizWiz-VQA val, EgoSchema subset, WearVQA*: answer-contained proxy, no judge);
+lowest held-out set at 280); E3 (TextVQA and VizWiz VQA accuracy, a fixed 500-item subset each, or every item where
+evaluated in full; WearVQA*: answer-contained proxy, no judge); multiple choice (CV-Bench, ...) is in the suite;
 the general suite (lmms-eval, 0-100) where it exists. The teacher row is the reference (its E1 is 1 by definition).
 A run whose identity student (16 x 768) falls visibly below the teacher row points at the pipeline, not at size.
 """
@@ -23,8 +23,7 @@ sys.path.insert(0, ROOT)
 
 # (benchmark dir, metric, column): E3 mini-benchmarks and the application sets (run_eval.py, rule-based; WearVQA: the
 # deterministic "answer contained" proxy, its official metric needs an LLM judge)
-E3 = [("textvqa", "vqa_accuracy", "TextVQA"), ("cvbench", "cv_bench_overall", "CV-B"), ("vizwiz_vqa", "vqa_accuracy", "VizWiz"),
-      ("egoschema_subset", "accuracy", "EgoSch"), ("wearvqa", "proxy_contains", "WearVQA*")]
+E3 = [("textvqa", "vqa_accuracy", "TextVQA"), ("vizwiz_vqa", "vqa_accuracy", "VizWiz"), ("wearvqa", "proxy_contains", "WearVQA*")]
 
 
 def _mean(xs: list[float]) -> float | None:

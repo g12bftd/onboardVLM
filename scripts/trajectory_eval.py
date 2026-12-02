@@ -5,7 +5,8 @@ For each ``<run_dir>/step_<n>/`` (in step order), on fixed subsets so every poin
 * E1: fidelity on every held-out / corpus / target set (``max_images_per_set`` images each, a few budgets);
 * E2: ImageNet-1k k-NN and linear probes (``train_per_class`` per class, ``val_images`` val) and NYUv2 depth;
 * E3: downstream with the student grafted into Gemma 4, rule-based scores only (no LLM judge): TextVQA val and
-  CV-Bench (a seeded sample of ``e3_items`` questions each; ``--e3`` also accepts vizwiz_vqa, egoschema_subset);
+  VizWiz-VQA val (a seeded sample of ``e3_items`` questions each; ``--e3`` also accepts wearvqa); multiple-choice
+  benchmarks such as CV-Bench come from the general suite (lmms) only;
 * lmms (opt-in, ``--evals ...,lmms``): the full general suite (``onboard_vlm/eval/suites.py``, Cambrian-1 protocol,
   lmms-eval, every item) on the exports of ``--lmms_steps`` (default: the first and the last, i.e. before and after
   training), one job per benchmark (a failing benchmark does not take others with it; long ones spread over the GPUs);
@@ -34,7 +35,10 @@ import threading
 import time
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
-E3_BENCHMARKS = ("textvqa", "cvbench")  # general (OCR, vision-centric); the application sets stay available via --e3
+# open-ended short answers, where the in-house harness is checked (step 0 of the identity student = the teacher). Multiple-
+# choice benchmarks (CV-Bench, ...) come from lmms-eval's suite: Gemma 4 often reasons before the letter, which lmms-eval's
+# protocol handles (teacher CV-Bench 56 / 63) and the in-house one did not (first line only, short answers: ~32)
+E3_BENCHMARKS = ("textvqa", "vizwiz_vqa")
 
 
 def jobs_for(target: str, student_dir: str | None, a) -> list[tuple[str, list[str], str]]:
@@ -156,7 +160,8 @@ def main() -> None:
     p.add_argument("--val_images", type=int, default=10000)
     p.add_argument("--e3", default=",".join(E3_BENCHMARKS))
     p.add_argument("--e3_items", type=int, default=500, help="seeded sample of each --e3 benchmark (the curves' fixed subset)")
-    p.add_argument("--e3_all", default="", help="--e3 benchmarks evaluated on every item instead (e.g. vizwiz_vqa,wearvqa)")
+    p.add_argument("--e3_all", default="vizwiz_vqa,wearvqa",
+                   help="--e3 benchmarks evaluated on every item instead of the subset (default: VizWiz val, 4,319 questions, ~9 min)")
     p.add_argument("--lmms_steps", default="first,last", help="exports that get the full general suite: first,last | all | step numbers")
     p.add_argument("--lmms_budget", type=int, default=280)
     p.add_argument("--lmms_python", default=None, help="python of the lmms-eval environment (default: the onboardvlm-lmms conda env)")
@@ -170,9 +175,7 @@ def main() -> None:
     p.add_argument("--extra", nargs="*", default=[], help="Hydra overrides appended to every command (e.g. device=cpu)")
     p.add_argument("--dry_run", action="store_true")
     a = p.parse_args()
-    a.e3_all = {b for b in a.e3_all.split(",") if b}
-    if a.e3_all - set(a.e3.split(",")):
-        sys.exit(f"--e3_all {sorted(a.e3_all - set(a.e3.split(',')))} not in --e3 {a.e3}")
+    a.e3_all = {b for b in a.e3_all.split(",") if b} & set(a.e3.split(","))
     if "lmms" in a.evals:
         a.lmms_python = lmms_python(a.lmms_python)
         if not a.lmms_python and not a.dry_run:

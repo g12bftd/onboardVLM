@@ -174,7 +174,7 @@ tdir() { echo "$OUT/trajectories/_teacher_${1#gemma4_}"; }
 echo "study '$STUDY': ${#CONFIGS[@]} configurations x seeds {$SEEDS}, evaluated in ${!VLMS[*]} (${DRY:+dry run, }outputs in $OUT)" >&2
 for v in "${!VLMS[@]}"; do  # teacher references (and the blind floor) in every VLM
   TD="$(tdir "$v")"
-  if [ -f "$TD/eval/e2/results.json" ] && [ -f "$TD/eval/e3/cvbench/metrics.json" ] && { ! has_lmms || { [ "$(n_tasks "$TD/eval/lmms")" -ge "$SUITE_N" ] && [ "$(n_tasks "$TD/eval/lmms_blind")" -ge "$SUITE_N" ]; }; }; then
+  if [ -f "$TD/eval/e2/results.json" ] && [ -f "$TD/eval/e3/vizwiz_vqa/metrics.json" ] && { ! has_lmms || { [ "$(n_tasks "$TD/eval/lmms")" -ge "$SUITE_N" ] && [ "$(n_tasks "$TD/eval/lmms_blind")" -ge "$SUITE_N" ]; }; }; then
     echo "  done     teacher reference ($TD)" >&2
   else
     sub "ovlm-eval-teacher-${v#gemma4_}" "$EVAL_TIME" "" scripts/trajectory_eval.py --run_dir "$TD" --teacher \
@@ -241,7 +241,7 @@ for c in "${CONFIGS[@]}"; do
       else ED="eval_vlm_$(key_of "$v")"; EV="$(echo ",$EVALS," | sed 's/,e1,/,/; s/,e2,/,/; s/^,//; s/,$//')"; JN="eval-${RUN}-in-${v#gemma4_}"
         VA=(--vlm_id "$(vlm_of "$v")" --eval_tag "vlm_$(key_of "$v")"); fi
       [ -n "$EV" ] || continue
-      n_done=$(count "$TR" -path "*/$ED/e3/cvbench/metrics.json")
+      n_done=$(count "$TR" -path "*/$ED/e3/vizwiz_vqa/metrics.json")
       last="$(ls -d "$TR"/step_* 2>/dev/null | tail -1 || true)"
       n_lmms=$([ -n "$last" ] && n_tasks "$last/$ED/lmms" || echo 0)
       if [ -z "$train" ] && [ "$n_steps" -gt 0 ] && [ "$n_done" -eq "$n_steps" ] && { ! has_lmms || [ "$n_lmms" -ge "$SUITE_N" ]; }; then

@@ -259,5 +259,6 @@ BENCHMARKS: dict[str, BenchmarkSpec] = {
     # multiple choice: 64 tokens, room for the preamble Gemma 4 often writes before the letter ("Based on the image, ...":
     # with 8 tokens, 272 of 500 CV-Bench answers stopped before it)
     "egoschema": BenchmarkSpec("egoschema", "egoschema", "video", 64, score_egoschema, export_egoschema),
-    "cvbench": BenchmarkSpec("cvbench", "cvbench", "image", 64, score_cvbench, None),
+    # not in the default E3 set (lmms-eval's CV-Bench is used): kept usable, scoring the whole answer, not its first line
+    "cvbench": BenchmarkSpec("cvbench", "cvbench", "image", 64, score_cvbench, None, lambda s: s.strip()),
 }

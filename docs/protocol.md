@@ -182,7 +182,9 @@ resolution.
 * Every number is the mean ± std over three training seeds. Paired student–teacher differences use the per-item
   scores (`--log_samples`; ANLS recomputed per item for DocVQA / InfoVQA) with the hierarchical seed × item
   bootstrap and McNemar for binary scores, Holm-corrected over the suite (§7).
-* Over training (`scripts/trajectory_eval.py`): TextVQA val and CV-Bench (500 seeded items each) at every export;
+* Over training (`scripts/trajectory_eval.py`): TextVQA val and VizWiz-VQA val (500 seeded items each, open-ended
+  short answers, in-house harness) at every export; multiple-choice benchmarks (CV-Bench, ...) only through the suite,
+  whose answer extraction handles Gemma 4 reasoning before the letter;
   the full suite on the last export (`--lmms_steps`).
 * Application benchmarks stay available as a secondary check, not a selection criterion: VizWiz-VQA, WearVQA,
   EgoSchema (`run_eval.py benchmark=...`).
