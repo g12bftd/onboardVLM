@@ -31,6 +31,7 @@ import queue
 import subprocess
 import sys
 import threading
+import time
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 E3_BENCHMARKS = ("textvqa", "cvbench")  # general (OCR, vision-centric); the application sets stay available via --e3
@@ -163,6 +164,9 @@ def main() -> None:
     p.add_argument("--bootstrap", type=int, default=2000)
     p.add_argument("--steps", default=None, help="only these exports: first, last (latest so far), step numbers; comma-separated")
     p.add_argument("--lmms_tasks", default=None, help="only these suite benchmarks (comma-separated lmms-eval task names)")
+    p.add_argument("--lmms_dp", action="store_true",
+                   help="run each suite benchmark over all --gpus (data parallel), one benchmark at a time, after the other "
+                        "evaluations: ~--gpus x faster per benchmark (short partitions); default: one GPU per benchmark")
     p.add_argument("--extra", nargs="*", default=[], help="Hydra overrides appended to every command (e.g. device=cpu)")
     p.add_argument("--dry_run", action="store_true")
     a = p.parse_args()
@@ -228,28 +232,36 @@ def main() -> None:
         gpus.put(g)
     failures: list[str] = []
 
-    def work(target: str, name: str, cmd: list[str], marker: str) -> None:
+    def run(target: str, name: str, cmd: list[str], marker, devices: str) -> None:
+        tag = f"{a.eval_tag}_" if a.eval_tag else ""  # cross-VLM evaluations keep their own logs
+        logf = os.path.join(target, "eval", f"{tag}{name.replace('/', '_')}.log")
+        os.makedirs(os.path.dirname(logf), exist_ok=True)
+        t0 = time.time()
+        with open(logf, "w") as f:
+            rc = subprocess.run(cmd, cwd=ROOT, stdout=f, stderr=subprocess.STDOUT, env={**os.environ, "CUDA_VISIBLE_DEVICES": devices}).returncode
+        if rc == 0 and not done(marker):  # exit 0 is not enough: the evaluation must have written its result
+            rc = -1
+        msg = "ok" if rc == 0 else (f"FAILED (exit 0 but no result {marker}; see {logf})" if rc == -1 else f"FAILED (exit {rc}, see {logf})")
+        print(f"[trajectory_eval] {os.path.basename(target)} {name}: {msg} ({(time.time() - t0) / 60:.1f} min on GPU {devices})", flush=True)
+        if rc:
+            failures.append(f"{target} {name}")
+
+    def work(target: str, name: str, cmd: list[str], marker) -> None:
         g = gpus.get()
         try:
-            tag = f"{a.eval_tag}_" if a.eval_tag else ""  # cross-VLM evaluations keep their own logs
-            logf = os.path.join(target, "eval", f"{tag}{name.replace('/', '_')}.log")
-            os.makedirs(os.path.dirname(logf), exist_ok=True)
-            with open(logf, "w") as f:
-                rc = subprocess.run(cmd, cwd=ROOT, stdout=f, stderr=subprocess.STDOUT, env={**os.environ, "CUDA_VISIBLE_DEVICES": str(g)}).returncode
-            if rc == 0 and not done(marker):  # exit 0 is not enough: the evaluation must have written its result
-                rc = -1
-            msg = "ok" if rc == 0 else (f"FAILED (exit 0 but no result {marker}; see {logf})" if rc == -1 else f"FAILED (exit {rc}, see {logf})")
-            print(f"[trajectory_eval] {os.path.basename(target)} {name}: {msg}", flush=True)
-            if rc:
-                failures.append(f"{target} {name}")
+            run(target, name, cmd, marker, str(g))
         finally:
             gpus.put(g)
 
-    threads = [threading.Thread(target=work, args=job) for job in todo]
+    # --lmms_dp: suite benchmarks one at a time over all GPUs (run_lmms_eval.py runs one process per GPU), after the rest
+    dp = [j for j in todo if j[1].startswith("lmms")] if a.lmms_dp and a.gpus > 1 else []
+    threads = [threading.Thread(target=work, args=job) for job in todo if job not in dp]
     for t in threads:
         t.start()
     for t in threads:
         t.join()
+    for target, name, cmd, marker in dp:
+        run(target, name, cmd, marker, ",".join(str(g) for g in range(a.gpus)))
     if failures:
         sys.exit(f"[trajectory_eval] {len(failures)} evaluation(s) failed: {failures}")
 

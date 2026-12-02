@@ -715,3 +715,20 @@ def test_trajectory_eval_stages_runs_and_steps(tmp_path):
                         "--evals", "lmms", "--lmms_python", sys.executable, "--dry_run"], capture_output=True, text=True, cwd=ROOT, check=True)
     names = [ln.split()[1].rstrip(":") for ln in r.stdout.splitlines() if ln.startswith("  ")]
     assert "lmms/mme" not in names and "lmms_blind/mme" in names and "lmms/scienceqa_img" in names
+
+
+def test_trajectory_eval_lmms_dp_gives_each_benchmark_every_gpu(tmp_path):
+    """--lmms_dp: suite benchmarks run one at a time with every GPU visible (run_lmms_eval.py goes data parallel)."""
+    (tmp_path / "r" / "step_00000100").mkdir(parents=True)
+    fake = tmp_path / "fake_lmms.py"
+    fake.write_text("import json, os, sys\nout = sys.argv[sys.argv.index('--output_path') + 1]\ntask = sys.argv[sys.argv.index('--tasks') + 1]\n"
+                    "os.makedirs(out, exist_ok=True)\njson.dump({'results': {task: {}}}, open(os.path.join(out, 'x_results.json'), 'w'))\n"
+                    "print('devices', os.environ['CUDA_VISIBLE_DEVICES'])\n")
+    py = tmp_path / "py"
+    py.write_text(f"#!/bin/sh\nexec {sys.executable} {fake} \"$@\"\n")
+    py.chmod(0o755)
+    r = subprocess.run([sys.executable, os.path.join(ROOT, "scripts", "trajectory_eval.py"), "--run_dir", str(tmp_path / "r"), "--evals", "lmms",
+                        "--lmms_steps", "last", "--lmms_tasks", "mme,pope", "--lmms_dp", "--lmms_python", str(py), "--gpus", "4"],
+                       capture_output=True, text=True, cwd=ROOT, check=True)
+    assert r.stdout.count("on GPU 0,1,2,3") == 2
+    assert (tmp_path / "r" / "step_00000100" / "eval" / "lmms_pope.log").read_text().strip() == "devices 0,1,2,3"
