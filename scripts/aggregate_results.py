@@ -9,9 +9,9 @@
 Inputs (several comma-separated directories = independent training seeds of one model):
 
 * ``--eval``: ``run_eval.py`` output roots (``<root>/<benchmark>/scored.jsonl`` with per-item scores);
-* ``--lmms``: lmms-eval ``--log_samples`` outputs (``*_samples_<task>.jsonl``); the per-item score is
-  read from the sample record (best effort: the first numeric metric field, or ``score`` / ``acc`` /
-  ``correct`` inside a dict-valued metric field);
+* ``--lmms``: lmms-eval outputs: the general-suite table (categories, overall, seed mean +- std, retention, visual
+  retention vs ``--blind``) from the scores lmms-eval reported. Per-benchmark CIs and paired tests of the suite come
+  from ``scripts/lmms_stats.py`` (lmms-eval's own aggregations, checked against these reports), not from here;
 * ``--fidelity``: ``run_fidelity.py`` outputs (``summary.json``, ``per_image.jsonl``);
 * ``--probe``: ``run_probe.py`` outputs (``results.json``).
 
@@ -58,38 +58,6 @@ def load_eval_scores(root: str) -> dict[str, dict[str, float]]:
     return out
 
 
-def _lmms_item(rec: dict) -> float | None:
-    for k, v in rec.items():
-        if k in NON_METRIC:
-            continue
-        if isinstance(v, bool | int | float):
-            return float(v)
-        if isinstance(v, dict):
-            for kk in ("score", "acc", "accuracy", "correct", "exact_match", "anls"):
-                if isinstance(v.get(kk), bool | int | float):
-                    return float(v[kk])
-    return None
-
-
-def load_lmms_scores(root: str) -> dict[str, dict[str, float]]:
-    from onboard_vlm.eval.suites import item_score
-
-    out: dict[str, dict[str, float]] = {}
-    for path in glob.glob(os.path.join(root, "**", "*_samples_*.jsonl"), recursive=True):
-        task = re.sub(r"\.jsonl$", "", path.rsplit("_samples_", 1)[1])
-        scores = {}
-        with open(path) as f:
-            for line in f:
-                rec = json.loads(line)
-                s = item_score(task, rec)
-                s = _lmms_item(rec) if s is None else s
-                if s is not None:
-                    scores[str(rec.get("doc_id"))] = s
-        if scores:
-            out[f"lmms/{task}"] = scores
-    return out
-
-
 def load_lmms_headlines(root: str) -> dict[str, float]:
     """``{task: headline score on 0-100}`` from lmms-eval's ``*_results.json`` (``onboard_vlm.eval.suites.headlines``)."""
     from onboard_vlm.eval.suites import headlines
@@ -117,9 +85,14 @@ def suite_table(heads: dict[str, list[dict[str, float]]], reference: str | None,
             if have:  # per seed: mean over the category's benchmarks, then over seeds
                 e["categories"][c] = {**stats([float(np.mean([sd[t] for t in have])) for sd in seeds]), "benchmarks": have,
                                       "missing": [t for t in ts if t not in have]}
-        core = [t for ts in CATEGORIES.values() for t in ts if all(t in sd for sd in seeds)]
-        if core:
+        from onboard_vlm.eval.suites import JUDGED
+
+        need = [t for ts in CATEGORIES.values() for t in ts if t not in JUDGED or all(t in sd for sd in seeds)]
+        core = [t for t in need if all(t in sd for sd in seeds)]
+        if core and len(core) == len(need):  # an overall only over every core benchmark (else it is not comparable)
             e["overall"] = {**stats([float(np.mean([sd[t] for t in core])) for sd in seeds]), "benchmarks": core}
+        else:
+            e["overall_coverage"] = (len(core), len(need))
         out["models"][model] = e
     ref = out["models"].get(reference) if reference else None
     bl = out["models"].get(blind) if blind else None
@@ -128,6 +101,8 @@ def suite_table(heads: dict[str, list[dict[str, float]]], reference: str | None,
             v = scope[key]["mean"]
             r = (ref["categories"].get(key) if key != "overall" else ref.get("overall")) if ref else None
             b = (bl["categories"].get(key) if key != "overall" else bl.get("overall")) if bl else None
+            same = lambda x: x is not None and x.get("benchmarks") == scope[key].get("benchmarks")  # noqa: E731
+            r, b = (r if same(r) else None), (b if same(b) else None)  # compare only over the same benchmarks
             if r:
                 scope[key]["retention"] = v / r["mean"] if r["mean"] else float("nan")
                 if b and r["mean"] != b["mean"]:
@@ -212,10 +187,25 @@ def write_markdown(path: str, tables: dict, reference: str | None) -> None:
         lines += ["## General capabilities (Cambrian-1 categories, 0-100, seed mean +- std)", "",
                   "| model | " + " | ".join(cats) + " | overall | retention | visual retention |", "|---" * (len(cats) + 4) + "|"]
         for m, e in st["models"].items():
-            cells = [f"{e['categories'][c]['mean']:.1f} +- {e['categories'][c]['std']:.1f}" if c in e["categories"] else "-" for c in cats]
-            o = e.get("overall", {})
-            lines.append(f"| {m} | " + " | ".join(cells) + f" | {o.get('mean', float('nan')):.1f} | {o.get('retention', float('nan')):.3f} | "
-                         f"{o.get('visual_retention', float('nan')):.3f} |")
+            cells = [(f"{e['categories'][c]['mean']:.1f} +- {e['categories'][c]['std']:.1f}" + ("*" if e["categories"][c].get("missing") else ""))
+                     if c in e["categories"] else "-" for c in cats]
+            o = e.get("overall")
+            num = lambda x: f"{x:.3f}" if isinstance(x, float) else "-"  # noqa: E731
+            ov = f"{o['mean']:.1f}" if o else "n/a ({}/{} benchmarks)".format(*e.get("overall_coverage", (0, 0)))
+            lines.append(f"| {m} | " + " | ".join(cells) + f" | {ov} | {num((o or {}).get('retention'))} | {num((o or {}).get('visual_retention'))} |")
+        lines += ["", "\\* the category is missing some of its benchmarks for this model. Retention is computed only over the same "
+                  "benchmarks as the reference (visual retention: also as the blind run); the overall needs every core benchmark.", ""]
+        models = list(st["models"])
+        from onboard_vlm.eval.suites import CATEGORIES, EXTRA
+
+        groups = {**CATEGORIES, **EXTRA}
+        tasks = [t for c in st["categories"] for t in groups.get(c, []) if any(t in e["tasks"] for e in st["models"].values())]
+        lines += ["## Suite benchmarks: lmms-eval's own scores (0-100, seed mean)", "",
+                  "CIs and paired tests: `scripts/lmms_stats.py` (run in the onboardvlm-lmms env).", "",
+                  "| benchmark | " + " | ".join(models) + " |", "|---" * (len(models) + 1) + "|"]
+        for t in tasks:
+            cells = [f"{st['models'][m]['tasks'][t]['mean']:.1f}" if t in st["models"][m]["tasks"] else "-" for m in models]
+            lines.append(f"| {t} | " + " | ".join(cells) + " |")
         lines.append("")
     if tables.get("benchmarks"):
         lines += ["## Benchmarks", "", f"mean [95% bootstrap CI] | seeds mean +- std | retention and paired diff vs `{reference}` (Holm p)", "",
@@ -363,13 +353,6 @@ def main() -> None:
     runs: dict[str, list[dict]] = defaultdict(list)
     for model, dirs in _pairs(args.eval).items():
         runs[model] = [load_eval_scores(d) for d in dirs]
-    for model, dirs in _pairs(args.lmms).items():
-        lm = [load_lmms_scores(d) for d in dirs]
-        if model in runs:
-            for i, s in enumerate(lm):
-                runs[model][i].update(s) if i < len(runs[model]) else runs[model].append(s)
-        else:
-            runs[model] = lm
     heads = {model: [load_lmms_headlines(d) for d in dirs] for model, dirs in _pairs(args.lmms).items()}
     tables = {"suite": suite_table(heads, args.reference, args.blind) if any(any(h) for h in heads.values()) else {},
               "benchmarks": benchmark_table(dict(runs), args.reference) if runs else {},

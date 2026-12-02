@@ -506,14 +506,12 @@ def test_consistent_mixup_gives_teacher_and_student_the_same_pixels():
 
 def test_general_suite_tables_retention_and_visual_retention(tmp_path):
     """Cambrian-1 categories from lmms-eval results json (0-100), seed mean, retention vs the teacher, and the share
-    of the teacher's advantage over the blind run (grey images) a student keeps; per-question ANLS for DocVQA."""
+    of the teacher's advantage over the blind run (grey images) a student keeps (from lmms-eval's reported scores)."""
     from onboard_vlm.eval import suites
 
     assert "mmbench_en_dev" not in suites.tasks() and "mmbench_en_dev" in suites.tasks(judged=True)
     assert suites.to_100("mme", 1500) == 75.0 and suites.to_100("gqa", 0.6) == 60.0
     assert suites.anls("the cat", ["The cat"]) == 1.0 and suites.anls("dog", ["cat"]) == 0.0
-    assert suites.item_score("pope", {"pope_accuracy": {"score": 1.0}}) == 1.0
-    assert suites.item_score("cv_bench_2d", {"cv_bench_acc": {"is_correct": False}}) == 0.0
 
     def write(d, gqa, chartqa):
         d.mkdir(parents=True)
@@ -732,3 +730,25 @@ def test_trajectory_eval_lmms_dp_gives_each_benchmark_every_gpu(tmp_path):
                        capture_output=True, text=True, cwd=ROOT, check=True)
     assert r.stdout.count("on GPU 0,1,2,3") == 2
     assert (tmp_path / "r" / "step_00000100" / "eval" / "lmms_pope.log").read_text().strip() == "devices 0,1,2,3"
+
+
+def test_aggregate_results_uses_lmms_eval_scores_and_never_rescores_the_suite(tmp_path):
+    """A suite benchmark's score is lmms-eval's own; no per-question re-scoring here (MMVP's per-question mean is not its
+    pair accuracy): suite CIs and paired tests come from scripts/lmms_stats.py. No overall without every core benchmark."""
+    for model, (mmvp, pope) in {"teacher": (0.5, 0.80), "student": (0.0, 0.70)}.items():
+        d = tmp_path / model / "lmms" / "mmvp"
+        d.mkdir(parents=True)
+        json.dump({"results": {"mmvp": {"mmvp_pair_accuracy,none": mmvp}, "pope": {"pope_f1_score,none": pope}},
+                   "n-samples": {"mmvp": {"effective": 4, "original": 4}}}, open(d / "x_results.json", "w"))
+        with open(d / "x_samples_mmvp.jsonl", "w") as f:
+            for i, ok in enumerate([1, 0, 1, 0] if model == "teacher" else [1, 0, 0, 1]):
+                f.write(json.dumps({"doc_id": i, "mmvp_pair_accuracy": {"score": ok}, "target": "a", "filtered_resps": ["a" if ok else "b"]}) + "\n")
+    out = tmp_path / "tables"
+    subprocess.run([sys.executable, os.path.join(ROOT, "scripts", "aggregate_results.py"), "--out", str(out),
+                    "--lmms", f"teacher={tmp_path / 'teacher' / 'lmms'}", "--lmms", f"student={tmp_path / 'student' / 'lmms'}",
+                    "--reference", "teacher"], check=True, capture_output=True, text=True)
+    md = (out / "tables.md").read_text()
+    assert "| mmvp | 50.0 | 0.0 |" in md and "| pope | 80.0 | 70.0 |" in md  # lmms-eval's own scores
+    assert "n/a (" in md  # no overall: most core benchmarks are missing
+    tables = json.load(open(out / "tables.json"))
+    assert not any(b.startswith("lmms/") for b in tables["benchmarks"]) and "lmms_stats.py" in md

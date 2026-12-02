@@ -280,9 +280,10 @@ figure) and `scripts/aggregate_results.py` (`tables.tex` with booktabs, `tables.
   from its source. It has not been run end to end.
 * The E1 dataset repos and parquet columns were checked on the Hugging Face Hub. The COCO and
   ADE20K archive URLs are the official ones but were not downloaded here.
-* lmms-eval per-sample scores for paired tests are parsed heuristically (`onboard_vlm/eval/suites.item_score`;
-  MMMU open questions and MMVP pairs are approximations). Check them against lmms-eval's aggregate numbers.
-  Headline numbers always come from lmms-eval's own aggregates.
+* Suite statistics (`scripts/lmms_stats.py`, run in the lmms-eval environment): each benchmark's headline metric is
+  computed with lmms-eval's own aggregation function (from the task's YAML) over its per-question log; applied to
+  all questions it must reproduce lmms-eval's reported score to 1e-6, else the benchmark is reported INVALID. CIs
+  and paired tests resample the metric's scoring unit (question; MME image; MMVP pair). Nothing is re-scored.
 * The lmms-eval task names of the suite (`suites.CATEGORIES`) follow lmms-eval 0.7.4's registry; `lmms-eval
   --tasks list` on the cluster confirms them before the first full run.
 * The manifold-distillation weights (α, β, γ, K) and its reduction default to 1, 1, 1, 256 and the entry mean; the

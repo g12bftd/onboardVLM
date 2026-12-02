@@ -15,7 +15,8 @@ generation and scoring as published for Gemma 4), at a fixed soft-token budget.
   ``(student - blind) / (teacher - blind)``, the share of the teacher's *visual* advantage the student keeps.
 
 Every headline number is the task's own lmms-eval aggregate, normalised to 0-100 (MME perception: /20, as in
-Cambrian-1). Paired tests use per-question scores from ``--log_samples`` (``item_score``).
+Cambrian-1). CIs and paired tests: ``scripts/lmms_stats.py``, which computes each headline with lmms-eval's own
+aggregation over the ``--log_samples`` records (checked against the reported score), never by re-scoring.
 """
 
 from __future__ import annotations
@@ -42,7 +43,6 @@ HEADLINE: dict[str, tuple[str, float | None]] = {
     "cv_bench_3d": ("cv_bench_acc", None), "pope": ("pope_f1_score", None), "mmstar": ("average", None),
     "infovqa_val": ("anls", None), "hallusion_bench_image": ("aAcc", None),
 }
-ANLS_TASKS = {"docvqa_val", "infovqa_val"}
 
 
 def tasks(judged: bool = False, extra: bool = True) -> list[str]:
@@ -117,34 +117,6 @@ def anls(prediction: str, references: list[str], threshold: float = 0.5) -> floa
         s = 1.0 - lev(p, r) / n
         best = max(best, s if s >= threshold else 0.0)
     return best
-
-
-def item_score(task: str, rec: dict[str, Any]) -> float | None:
-    """Per-question score from an lmms-eval ``--log_samples`` record (for paired bootstrap / McNemar)."""
-    if task in ANLS_TASKS:
-        refs = rec.get("target")
-        refs = refs if isinstance(refs, list) else [refs]
-        pred = (rec.get("filtered_resps") or rec.get("resps") or [""])[0]
-        pred = pred[0] if isinstance(pred, list) else pred
-        return anls(pred, [r for r in refs if r is not None]) if refs else None
-    metric = HEADLINE.get(task, ("", None))[0]
-    keys = [metric] + [k for k in rec if k not in (metric,)]
-    for k in keys:
-        v = rec.get(k)
-        if isinstance(v, bool):
-            return float(v)
-        if isinstance(v, (int, float)) and k not in ("doc_id",):
-            return float(v)
-        if isinstance(v, dict):
-            for field in ("score", "is_correct", "correct", "acc"):
-                if field in v and isinstance(v[field], (int, float, bool)):
-                    return float(v[field])
-            if "pred" in v and "answer" in v:
-                return float(str(v["pred"]).strip().lower() == str(v["answer"]).strip().lower())
-            if "parsed_pred" in v and "answer" in v:  # MMMU (multiple choice exact; open questions approximated)
-                ans = v["answer"] if isinstance(v["answer"], list) else [v["answer"]]
-                return float(str(v["parsed_pred"]).strip().lower() in {str(a).strip().lower() for a in ans})
-    return None
 
 
 def main() -> None:

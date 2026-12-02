@@ -273,4 +273,6 @@ for v in "${!VLMS[@]}"; do
   done
   echo "general-suite table in $v (seed mean +- std, retention and visual retention vs its teacher):" >&2
   echo "  python scripts/aggregate_results.py --out $OUT/tables/${STUDY}_in_${K} --lmms teacher=$TD/eval/lmms --lmms blind=$TD/eval/lmms_blind$AGG --reference teacher --blind blind" >&2
+  echo "general-suite CIs and paired tests vs the teacher (lmms-eval's own scoring; in the onboardvlm-lmms env), per run, e.g.:" >&2
+  echo "  conda run -n onboardvlm-lmms python scripts/lmms_stats.py --model teacher=$TD/eval/lmms --model blind=$TD/eval/lmms_blind --model <run>=<step dir>/$ED/lmms --reference teacher --blind blind --out $OUT/tables/<run>_suite" >&2
 done
