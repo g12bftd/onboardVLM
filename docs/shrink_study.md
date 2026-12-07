@@ -36,6 +36,8 @@ at 16 x 768).
 | `depth` | `--depths` x the width of `--student`, teacher init | one column of the grid |
 | `width` | the depth of `--student` x `--widths`, teacher init | one row of the grid |
 | `init` | 8 x 384: teacher-uniform, teacher-first, random | does inheriting the teacher's weights matter, and how? |
+| `grid --init random` | the grid, randomly initialised (`student.init=random`, runs `..._x1-none-random_s<seed>`) | what distillation alone reaches, without the teacher's weights |
+| `checks` | no training: lmms-eval's constant-answer dummy model and its own Gemma 4 on every benchmark of `--lmms-tasks` | what the scores are checked against (`scripts/check_study.py`) |
 
 Run names spell out the teacher whose LM-input space is distilled into, the input recipe, the objective, the learning
 rate and the size (`lit_e2b_it_full280_mse_mx0.0_lr0.001_L8_D384_x1-none`; `--teacher gemma4_e4b` gives `lit_e4b_it_...`),
@@ -89,6 +91,51 @@ bash scripts/slurm/submit_shrink_study.sh --account <project> --study depth -- a
 script prints the plot command; `scripts/plot_study.py` writes PNG, PDF and a CSV table per figure:
 `curves_fidelity`, `curves_budgets`, `curves_groups`, `trajectory_e1/e2/e3`, `final_vs_params`,
 `grid_<metric>` (grid study) and `fidelity_vs_downstream` (Spearman rho, 95% CI from a bootstrap over runs).
+
+### Seeds, random init and raw scores (one command per step)
+
+Every step is one command, safe to re-run: it submits only what is missing (trained runs, finished evaluations
+and queued jobs are skipped), so re-running it after a failure, or to add seeds, never trains or evaluates twice.
+
+```bash
+S="bash scripts/slurm/submit_shrink_study.sh --account <project>"
+$S --study checks                                     # constant answers + lmms-eval's own Gemma 4 (harness check)
+$S --study grid --init teacher --seeds 0,1,2 --evals lmms --lmms-steps first,last --first-seeds 0 --lmms-tasks six -- allow_missing_sources=true
+$S --study grid --init random  --seeds 0,1,2 --evals lmms --lmms-steps first,last --lmms-tasks six -- allow_missing_sources=true
+$S --study grid --init random  --seeds 0,1,2 --evals lmms --lmms-steps first,last --lmms-tasks six --status -- allow_missing_sources=true
+python scripts/check_study.py                         # PASS / FAIL per check, exit 1 on a FAIL
+python scripts/raw_scores.py                          # the table; <root>/tables/raw_scores.csv
+```
+
+* **Time limits.** Every job is a chain of `--retries` attempts (default 3): attempt k starts only if attempts
+  1..k-1 did not succeed (`--dependency=afternotok`, `--kill-on-invalid-dep=yes`). `run_pack.sbatch` skips
+  trained runs (`students/<run>/student.safetensors`) and resumes the others from their newest checkpoint
+  (`checkpoints/<run>/*.ckpt`, written at every validation, i.e. every half epoch; `resume_ckpt=...
+  validate_at_start=false`). A lock (`$ONBOARD_VLM_OUT/locks/<run>`) keeps two running jobs off one run.
+  A resumed run replays the batches of its interrupted half epoch. If a checkpoint is corrupt, delete it: the
+  next attempt resumes from the next newest.
+* **Evaluations.** One job per training job, after all of its attempts (`afterany`), with `--require_trained`:
+  only finished runs are evaluated, so `last` is always the final export. Finished benchmarks are skipped, so a
+  timed-out evaluation continues where it stopped; one that ran before its runs were trained is submitted again
+  by re-running the command. `--first-seeds 0`: step 0 of a teacher-initialised student is the same for every
+  seed (deterministic init), so it is evaluated on seed 0 only (`check_study.py` checks the step-0 exports are
+  identical). Random-initialised students differ per seed, so every seed's step 0 is evaluated.
+* **Same recipe.** Before submitting, every new run's overrides are compared with those of its size's seed-0,
+  teacher-initialised run (`hydra/distill/<run>/.hydra/overrides.yaml`). They may differ only in seed,
+  `student.init` and `experiment_name`. Otherwise nothing is submitted (`--allow-recipe-change` to train
+  anyway). `check_study.py` compares the full saved configurations after training.
+* **`--status`** (= `--dry-run`): per run and evaluation, done / queued / to submit (new or resumed), and the
+  counts.
+* **`check_study.py`**:
+  * *harness*: lmms-eval's own Gemma 4 and our wrapper without a student answer every question identically;
+  * *identity*: the 16 x 768 student at step 0 answers like the teacher;
+  * *step 0*: identical across seeds for teacher init, different for random init;
+  * *recipe*: the saved configurations;
+  * *complete*: every run trained and every required snapshot scored on full splits;
+  * *resumed* and *datasets*: information only.
+* **`raw_scores.py`**: one row per size, init, snapshot (step 0 / final) and seed, with a plain mean +- sd per
+  group, next to the teacher, lmms-eval's Gemma 4, the blind control and the constant answers. Scores are
+  lmms-eval's headline metric per task (0-100); `~` marks a score on fewer questions than the full split.
 
 ## 6. Reading the results
 

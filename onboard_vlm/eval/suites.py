@@ -33,6 +33,19 @@ CATEGORIES: dict[str, list[str]] = {
 EXTRA: dict[str, list[str]] = {"Hallucination & vision-indispensable": ["pope", "mmstar"], "OCR (extra)": ["infovqa_val"],
                                "Assistive (extra)": ["vizwiz_vqa_val"]}  # VizWiz: questions from blind users' photos
 JUDGED = {"mmbench_en_dev", "mathvista_testmini", "hallusion_bench_image"}  # need an OpenAI key in lmms-eval 0.7.4
+# named subsets (``trajectory_eval.py --lmms_tasks six``): "six" = the benchmarks of the size study, one per ability
+# (scene text, charts, object hallucination, 2D and 3D spatial relations, blind users' photos), no GPT judge
+TASK_SETS: dict[str, list[str]] = {"six": ["textvqa_val", "chartqa", "pope", "cv_bench_2d", "cv_bench_3d", "vizwiz_vqa_val"]}
+
+
+def task_list(spec: str) -> list[str]:
+    """Comma-separated lmms-eval task names and / or names of ``TASK_SETS``, expanded in order, without repeats."""
+    out: list[str] = []
+    for w in (x.strip() for x in spec.split(",") if x.strip()):
+        for t in TASK_SETS.get(w, [w]):
+            if t not in out:
+                out.append(t)
+    return out
 
 # headline metric of each task in lmms-eval's results json ("<metric>,none"), and its scale to 0-100
 HEADLINE: dict[str, tuple[str, float | None]] = {

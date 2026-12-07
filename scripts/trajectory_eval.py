@@ -19,6 +19,8 @@ Outputs go to ``<run_dir>/step_<n>/eval/{e1,e2,e3/<task>,apps/<benchmark>,lmms/<
 skipped (an lmms-eval task counts as done when any results file under ``eval/e3`` or ``eval/lmms`` has it, also from the
 earlier one-job-per-category layout), so the script can be re-run. Jobs run in parallel, one per GPU, over every ``--run_dir`` given.
 ``--steps`` picks exports: ``first``, ``last`` (the latest so far, for a run still training), step numbers, or all.
+``--require_trained``: a run whose training has not finished (no ``<output root>/students/<run_id>`` export) is not
+evaluated and counts as a failure, so ``last`` is always the final export (the study launcher's evaluation jobs).
 ``--teacher`` evaluates the original encoder once (E2, E3) into ``<run_dir>`` as the reference line of the plots.
 
     python scripts/trajectory_eval.py --run_dir $ONBOARD_VLM_OUT/trajectories/<run_id> --gpus 4
@@ -175,7 +177,10 @@ def main() -> None:
     p.add_argument("--judged", action="store_true", help="also the GPT-judged benchmarks of the suite (needs OPENAI_API_KEY)")
     p.add_argument("--bootstrap", type=int, default=2000)
     p.add_argument("--steps", default=None, help="only these exports: first, last (latest so far), step numbers; comma-separated")
-    p.add_argument("--lmms_tasks", default=None, help="only these suite benchmarks (comma-separated lmms-eval task names)")
+    p.add_argument("--lmms_tasks", default=None, help="only these suite benchmarks: lmms-eval task names or named sets "
+                   "(onboard_vlm/eval/suites.py TASK_SETS, e.g. six), comma-separated")
+    p.add_argument("--require_trained", action="store_true",
+                   help="skip (and fail on) runs without a final export in <output root>/students/<run_id>")
     p.add_argument("--lmms_dp", action="store_true",
                    help="run each suite benchmark over all --gpus (data parallel), one benchmark at a time, after the other "
                         "evaluations: ~--gpus x faster per benchmark (short partitions); default: one GPU per benchmark")
@@ -191,12 +196,13 @@ def main() -> None:
     a.vlm_id = a.vlm_id or {"gemma4_e2b": "google/gemma-4-E2B-it", "gemma4_e4b": "google/gemma-4-E4B-it"}.get(a.teacher_config, "google/gemma-4-E2B-it")
 
     sys.path.insert(0, ROOT)
-    from onboard_vlm.eval.suites import CATEGORIES, EXTRA
+    from onboard_vlm.eval.suites import CATEGORIES, EXTRA, task_list
 
     all_tasks = [t for ts in {**CATEGORIES, **EXTRA}.values() for t in ts]
-    a.lmms_tasks = set(a.lmms_tasks.split(",")) if a.lmms_tasks else set(all_tasks)
+    a.lmms_tasks = set(task_list(a.lmms_tasks)) if a.lmms_tasks else set(all_tasks)
     if a.lmms_tasks - set(all_tasks):
         sys.exit(f"--lmms_tasks: unknown {sorted(a.lmms_tasks - set(all_tasks))}; known: {all_tasks}")
+    untrained: list[str] = []
     if a.teacher_mode:
         if len(a.run_dir) != 1:
             sys.exit("--teacher takes one --run_dir")
@@ -206,13 +212,18 @@ def main() -> None:
     else:
         runs = []
         for rd in a.run_dir:
+            export = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(rd))), "students", os.path.basename(os.path.normpath(rd)))
+            if a.require_trained and not os.path.isfile(os.path.join(export, "student.safetensors")):
+                print(f"[trajectory_eval] {rd}: not trained yet (no {export}/student.safetensors); skipped", flush=True)
+                untrained.append(rd)
+                continue
             steps = select_steps(sorted(glob.glob(os.path.join(rd, "step_*"))), a.steps)
             if steps:
                 runs.append((rd, [(s, s) for s in steps]))
             else:
                 print(f"[trajectory_eval] {rd}: no step_* exports{' matching --steps ' + a.steps if a.steps else ''}; skipped", flush=True)
         if not runs:
-            sys.exit("no step_* exports under any --run_dir (TrajectoryCallback)")
+            sys.exit(f"[trajectory_eval] {len(untrained)} run(s) not trained yet" if untrained else "no step_* exports under any --run_dir (TrajectoryCallback)")
     todo, n_done = [], 0
     for rd, targets in runs:
         names = [os.path.basename(os.path.normpath(t)) for t, _ in targets]
@@ -271,8 +282,8 @@ def main() -> None:
         t.join()
     for target, name, cmd, marker in dp:
         run(target, name, cmd, marker, ",".join(str(g) for g in range(a.gpus)))
-    if failures:
-        sys.exit(f"[trajectory_eval] {len(failures)} evaluation(s) failed: {failures}")
+    if failures or untrained:
+        sys.exit(f"[trajectory_eval] {len(failures)} evaluation(s) failed: {failures}; {len(untrained)} run(s) not trained yet: {untrained}")
 
 
 if __name__ == "__main__":

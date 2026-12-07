@@ -25,6 +25,24 @@
 #               16 x 768 is the teacher itself = the identity check), from the teacher, with the current recipe
 #   depth / width   one row / column of it (--student gives the other size); init: teacher vs random init (8 x 384)
 #
+#   checks      no training: what the scores are checked against (scripts/check_study.py reads them): every benchmark
+#               of --lmms-tasks (default: six) answered with a constant (lmms-eval's dummy model: yes, no,
+#               unanswerable, A-D) and lmms-eval's own Gemma 4 on every question (the harness check)
+#
+# --init random (studies built from lit/base, e.g. grid): the same configurations with a randomly initialised student
+# (student.init=random), named <name>-random_s<seed>. Before training, every new run's overrides are compared with
+# those of the seed-0, teacher-initialised run of its configuration (its .hydra/overrides.yaml): they may differ only in
+# seed, student.init and experiment_name, otherwise nothing is submitted (--allow-recipe-change to train anyway).
+#
+# Time limits: every job is a chain of --retries attempts (default 3; --dependency=afternotok on the earlier ones), so
+# a timed-out or failed job is followed by the next attempt, which continues: run_pack.sbatch skips trained runs and
+# resumes interrupted ones from their last checkpoint; trajectory_eval.py skips finished evaluations. An evaluation job
+# waits for its training job's attempts (afterany) and evaluates only finished runs (--require_trained); evaluations
+# are grouped like training, up to --per-node runs per job. --lmms-tasks picks the suite benchmarks (names or sets of
+# onboard_vlm/eval/suites.py TASK_SETS, e.g. six); --first-seeds 0 evaluates the first export only on seed 0 (a
+# teacher-initialised student is the same at step 0 for every seed: scripts/check_study.py checks it).
+# --status (= --dry-run) prints, per run and evaluation, done / queued / to submit, and the counts.
+#
 # --teacher gemma4_e2b | gemma4_e4b: the LM-input space distilled into (in every run name); --eval-vlms e2b,e4b also
 # evaluates every student in the other VLM (E3 + general suite, in eval_vlm_<key>/); --only '<glob>' keeps the
 # configurations whose run name matches. Re-running is safe: finished runs ($ONBOARD_VLM_OUT/students/<run_id>) and
@@ -35,6 +53,7 @@ set -euo pipefail
 ACCOUNT="" STUDY="" SEEDS="0,1,2" TIME="24:00:00" EVAL_TIME="24:00:00" DRY="" LIST="" TEACHER_CFG="gemma4_e2b"
 LIT_STUDENT="8 768" LIT_OBJECTIVE="mse" LIT_INPUT="full280" LIT_LR="0.001" MD_SCALE="1.0" LMMS_STEPS="last" EVALS="e1,e2,e3,lmms"
 EVAL_VLMS="" ONLY="*" DEPTHS="2 4 8 12 16" WIDTHS="256 384 512 768" PER_NODE=4
+LIT_INIT="teacher" RETRIES=3 LMMS_TASKS="" FIRST_SEEDS="" ALLOW_RECIPE=""
 EXTRA=()
 while [ $# -gt 0 ]; do
   case "$1" in
@@ -56,13 +75,20 @@ while [ $# -gt 0 ]; do
     --evals) EVALS="$2"; shift 2 ;;                  # trajectory evaluations (drop lmms to skip the full general suite)
     --lmms-steps) LMMS_STEPS="$2"; shift 2 ;;        # exports that get the full general suite: last | first,last | all
     --per-node) PER_NODE="$2"; shift 2 ;;            # training runs per node job, one per GPU (default 4)
+    --init) LIT_INIT="$2"; shift 2 ;;                # teacher | random: the student's initialisation (lit/base studies)
+    --retries) RETRIES="$2"; shift 2 ;;              # attempts per job (afternotok chain; default 3)
+    --lmms-tasks) LMMS_TASKS="$2"; shift 2 ;;        # suite benchmarks: lmms-eval task names or sets (six), comma-separated
+    --first-seeds) FIRST_SEEDS="$2"; shift 2 ;;      # seeds whose first export gets the suite (default: every seed)
+    --allow-recipe-change) ALLOW_RECIPE=1; shift ;;  # train even if a run's overrides differ from its seed-0 run's
     --list) LIST=1; DRY=1; shift ;;
-    --dry-run) DRY=1; shift ;;
+    --dry-run|--status) DRY=1; shift ;;
     --) shift; EXTRA=("$@"); break ;;
     *) echo "unknown option $1" >&2; exit 2 ;;
   esac
 done
 [ -n "$ACCOUNT" ] || [ -n "$DRY" ] || { echo "--account <project> is required" >&2; exit 2; }
+case "$LIT_INIT" in teacher|random) ;; *) echo "--init teacher | random" >&2; exit 2 ;; esac
+[[ "$RETRIES" =~ ^[1-9][0-9]*$ ]] || { echo "--retries <attempts, at least 1>" >&2; exit 2; }
 CODE="$(cd "$(dirname "$0")/../.." && pwd)"
 export ONBOARD_VLM_CODE="$CODE"
 JOB="$CODE/scripts/slurm/run.sbatch"
@@ -84,7 +110,10 @@ shrink() {  # shrink <layers> <width> <init> <layer_selection> <width_selection>
 }
 lit() {  # lit <objective> <mixup alpha> <layers> <width> <share_every> <share_transform> [md scale]   (env: T, IN, LR)
   local t="${T:-$TEACHER_CFG}" in="${IN:-$LIT_INPUT}" lr="${LR:-$LIT_LR}" m; m="$(mdo "$1" "${7:-}")"
-  echo "lit_$(key_of "$t")_${in}_$1${m%%|*}_mx$2_lr${lr}_L$3_D$4_x$5-$6|+experiment=lit/base teacher=$t input=$in objective=$1 data_module.collator.mixup_alpha=$2 task.optimizer.lr=$lr student.num_hidden_layers=$3 student.hidden_size=$4 student.share_every=$5 student.share_transform=$6 ${m#*|}"
+  local n="lit_$(key_of "$t")_${in}_$1${m%%|*}_mx$2_lr${lr}_L$3_D$4_x$5-$6" o="" mo="${m#*|}"
+  # random init: lit/base's experiment_name has no init field, so the name (and run_id) is set explicitly
+  if [ "$LIT_INIT" = random ]; then n+="-random"; o=" student.init=random experiment_name=$n"; fi
+  echo "$n|+experiment=lit/base teacher=$t input=$in objective=$1 data_module.collator.mixup_alpha=$2 task.optimizer.lr=$lr student.num_hidden_layers=$3 student.hidden_size=$4 student.share_every=$5 student.share_transform=$6${mo:+ $mo}$o"
 }
 names() { local n=""; for i in "$@"; do n+="${CONFIGS[$i]%%|*} "; done; echo "${n% }"; }
 read -r SL SD <<< "$LIT_STUDENT"
@@ -126,32 +155,42 @@ case "$STUDY" in
   depth) CONFIGS=(); for L in $DEPTHS; do CONFIGS+=("$(lit "$O" 0.0 "$L" "${SD}" 1 none)"); done ;;
   width) CONFIGS=(); for D in $WIDTHS; do CONFIGS+=("$(lit "$O" 0.0 "$SL" "$D" 1 none)"); done ;;
   init) CONFIGS=("$(shrink 8 384 teacher uniform uniform)" "$(shrink 8 384 teacher first first)" "$(shrink 8 384 random uniform uniform)") ;;
-  *) echo "--study references | identity | lr | target | input | objective | md_scale | mixup | multiplex | depth | width | init | grid" >&2; exit 2 ;;
+  checks) CONFIGS=() ;;
+  *) echo "--study references | checks | identity | lr | target | input | objective | md_scale | mixup | multiplex | depth | width | init | grid" >&2; exit 2 ;;
 esac
 IFS=, read -r -a GLOBS <<< "$ONLY"  # patterns, not expanded against files
 KEPT=(); for c in "${CONFIGS[@]}"; do for g in "${GLOBS[@]}"; do if [[ "${c%%|*}" == $g ]]; then KEPT+=("$c"); break; fi; done; done
 CONFIGS=("${KEPT[@]}")
 if [ -n "$LIST" ]; then [ ${#CONFIGS[@]} -eq 0 ] || printf '%s\n' "${CONFIGS[@]}"; exit 0; fi
 
+# jobs already in the queue: job name -> the ids of its queued / running jobs (a chain's attempts share the name)
 declare -A QUEUED
 if command -v squeue >/dev/null 2>&1; then
-  while read -r jid jname; do QUEUED[$jname]="$jid"; done < <(squeue -u "$ME" -h -o '%i %j' 2>/dev/null || true)
+  while read -r jid jname; do QUEUED[$jname]="${QUEUED[$jname]:+${QUEUED[$jname]}:}$jid"; done < <(squeue -u "$ME" -h -o '%i %j' 2>/dev/null || true)
 fi
-sub() {  # sub <job-name> <time> <dependency or ""> <args for run.sbatch...>; prints the job id
-  local name="$1" time="$2" dep="$3"; shift 3
-  if [ -n "${QUEUED[$name]:-}" ]; then echo "  queued   $name (job ${QUEUED[$name]})" >&2; echo "${QUEUED[$name]}"; return; fi
-  if [ -n "$DRY" ]; then echo "  submit   $name ($time)${dep:+ after $dep}: $*" >&2; echo "<$name>"; return; fi
-  local id
-  id=$(sbatch --parsable --account="$ACCOUNT" --time="$time" --job-name="$name" --output="$SLURM_LOG_DIR/%x-%j.out" \
-    --kill-on-invalid-dep=yes ${dep:+--dependency=afterok:$dep} "$JOB" "$@")
-  id="${id%%;*}"
-  echo "  submit   $name -> job $id${dep:+ after $dep}" >&2
-  echo "$id"
+chain() {  # chain <job-name> <time> <job ids to wait for (afterany), or ""> <batch script> <args...>: prints the attempts' ids
+  local name="$1" time="$2" dep="$3" ids="" id k d; shift 3
+  for ((k = 1; k <= RETRIES; k++)); do  # attempt k runs only if attempts 1 .. k-1 all ended without success
+    if [ "$k" -eq 1 ]; then d="${dep:+afterany:$dep}"; else d="afternotok:$ids"; fi
+    id=$(sbatch --parsable --account="$ACCOUNT" --time="$time" --job-name="$name" --output="$SLURM_LOG_DIR/%x-%j.out" \
+      --kill-on-invalid-dep=yes ${d:+--dependency=$d} "$@") || { echo "  FAILED   sbatch of $name (attempt $k): run this again later" >&2; return 1; }
+    ids="${ids:+$ids:}${id%%;*}"
+  done
+  echo "  submit   $name -> jobs $ids${dep:+ after $dep}" >&2
+  echo "$ids"
 }
-count() { find "$@" 2>/dev/null | wc -l || true; }
-SUITE_N=18  # general-suite benchmarks without a GPT judge (onboard_vlm/eval/suites.py): 14 Cambrian-1 + POPE, MMStar, InfoVQA, VizWiz
-n_tasks() {  # benchmarks with an lmms-eval result under $1 (one job per benchmark, or the earlier one per category)
-  python3 - "$1" 2>/dev/null <<'PY' || echo 0
+sub() {  # sub <job-name> <time> <job ids to wait for, or ""> <args for run.sbatch...>; prints the job ids
+  local name="$1" time="$2" dep="$3"; shift 3
+  if [ -n "${QUEUED[$name]:-}" ]; then echo "  queued   $name (jobs ${QUEUED[$name]})" >&2; echo "${QUEUED[$name]}"; return; fi
+  if [ -n "$DRY" ]; then echo "  submit   $name ($time, $RETRIES attempts)${dep:+ after $dep}: $*" >&2; echo "<$name>"; return; fi
+  chain "$name" "$time" "$dep" "$JOB" "$@"
+}
+evals_left() {  # evals_left <trajectory_eval.py args...>: "<run dir> <evaluations still to run>" per run it would evaluate
+  python3 "$CODE/scripts/trajectory_eval.py" "$@" --lmms_python dry --dry_run 2>/dev/null \
+    | sed -n 's/^\[trajectory_eval\] \(.*\): \([0-9][0-9]*\) evaluations to run (.*$/\1 \2/p' || true
+}
+missing_tasks() {  # missing_tasks <lmms-eval output dir> <tasks, comma-separated>: the tasks without a result there
+  python3 - "$1" "$2" <<'PY'
 import glob, json, os, sys
 have = set()
 for p in glob.glob(os.path.join(sys.argv[1], "**", "*_results.json"), recursive=True):
@@ -159,56 +198,126 @@ for p in glob.glob(os.path.join(sys.argv[1], "**", "*_results.json"), recursive=
         have.update(json.load(open(p)).get("results", {}))
     except Exception:
         pass
-print(len(have))
+print(",".join(t for t in sys.argv[2].split(",") if t not in have))
 PY
 }
-has_lmms() { case ",$EVALS," in *,lmms,*) return 0 ;; *) return 1 ;; esac; }
+tdir() { echo "$OUT/trajectories/_teacher_${1#gemma4_}"; }
+PACK_DIR="${SLURM_LOG_DIR:-$OUT/slurm}/packs"
+
+if [ "$STUDY" = checks ]; then  # constant answers and lmms-eval's own Gemma 4: what check_study.py compares with
+  TASKS="$(python3 -c "import sys; sys.path.insert(0, sys.argv[1]); from onboard_vlm.eval.suites import task_list; print(','.join(task_list(sys.argv[2])))" "$CODE" "${LMMS_TASKS:-six}")"
+  echo "study 'checks' on $TASKS (${DRY:+dry run, }outputs in $OUT/lmms_eval)" >&2
+  D="$OUT/lmms_eval/dummy"
+  for spec in "yes:pope,vizwiz_vqa_val,textvqa_val,chartqa" "no:pope,vizwiz_vqa_val,textvqa_val,chartqa" "unanswerable:vizwiz_vqa_val" \
+              "A:cv_bench_2d,cv_bench_3d" "B:cv_bench_2d,cv_bench_3d" "C:cv_bench_2d" "D:cv_bench_2d"; do
+    r="${spec%%:*}"; want=""
+    IFS=, read -r -a ts <<< "${spec#*:}"
+    for t in "${ts[@]}"; do case ",$TASKS," in *",$t,"*) want="${want:+$want,}$t" ;; esac; done
+    [ -n "$want" ] || continue
+    left="$(missing_tasks "$D/$r" "$want")"
+    if [ -z "$left" ]; then echo "  done     always '$r' ($want)" >&2; continue; fi
+    # one process: lmms-eval's dummy model does not split the questions over processes
+    ONBOARD_VLM_ENV=onboardvlm-lmms ONBOARD_LMMS_PROCESSES=1 sub "ovlm-dummy-$r" 01:00:00 "" run_lmms_eval.py --model dummy \
+      --model_args "response=$r" --tasks "$left" --batch_size 1 --log_samples --output_path "$D/$r" >/dev/null
+  done
+  C="$OUT/lmms_eval/control_full/gemma4"
+  left="$(missing_tasks "$C" "$TASKS")"
+  if [ -z "$left" ]; then
+    echo "  done     lmms-eval's gemma4 on every question ($C)" >&2
+  else  # lmms-eval's loader takes no revision: the pinned snapshot of the teacher's checkpoint, by path
+    if [ -n "$DRY" ]; then P="<pinned google/gemma-4-E2B-it snapshot>"; else
+      P="$(python3 -c "from huggingface_hub import snapshot_download; from onboard_vlm.teachers.gemma4 import resolve_revision as r; m = 'google/gemma-4-E2B-it'; print(snapshot_download(m, revision=r(m, None)))")"
+    fi
+    ONBOARD_VLM_ENV=onboardvlm-lmms sub ovlm-control-gemma4 04:00:00 "" run_lmms_eval.py --model gemma4 \
+      --model_args "pretrained=$P,max_soft_tokens=280" --tasks "$left" --batch_size 1 --log_samples --output_path "$C" >/dev/null
+  fi
+  echo "when these have finished: python scripts/check_study.py" >&2
+  exit 0
+fi
 
 # VLMs everything is evaluated in: the run teachers' own, plus --eval-vlms
 declare -A VLMS
 VLMS[$TEACHER_CFG]=1
 for c in "${CONFIGS[@]}"; do for o in ${c#*|}; do case "$o" in teacher=*) VLMS[${o#teacher=}]=1 ;; esac; done; done
 for v in ${EVAL_VLMS//,/ }; do VLMS[$(cfg_of "$v")]=1; done
-tdir() { echo "$OUT/trajectories/_teacher_${1#gemma4_}"; }
+echo "study '$STUDY'${CONFIGS:+ (init: $LIT_INIT)}: ${#CONFIGS[@]} configurations x seeds {$SEEDS}, evaluated in ${!VLMS[*]} (${DRY:+dry run, }outputs in $OUT)" >&2
 
-echo "study '$STUDY': ${#CONFIGS[@]} configurations x seeds {$SEEDS}, evaluated in ${!VLMS[*]} (${DRY:+dry run, }outputs in $OUT)" >&2
-for v in "${!VLMS[@]}"; do  # teacher references (and the blind floor) in every VLM
-  TD="$(tdir "$v")"
-  if [ -f "$TD/eval/e2/results.json" ] && [ "$(n_tasks "$TD/eval/e3")" -ge 2 ] && { ! has_lmms || { [ "$(n_tasks "$TD/eval/lmms")" -ge "$SUITE_N" ] && [ "$(n_tasks "$TD/eval/lmms_blind")" -ge "$SUITE_N" ]; }; }; then
-    echo "  done     teacher reference ($TD)" >&2
-  else
-    sub "ovlm-eval-teacher-${v#gemma4_}" "$EVAL_TIME" "" scripts/trajectory_eval.py --run_dir "$TD" --teacher \
-      --teacher_config "$v" --evals "$EVALS" --gpus 4 >/dev/null
-  fi
-done
-# training: every run on one GPU, up to $PER_NODE runs per node job (run_pack.sbatch), longest runs packed together
-PACK_DIR="${SLURM_LOG_DIR:-$OUT/slurm}/packs"
-declare -A TRAIN_JOB PACKED
-for jname in "${!QUEUED[@]}"; do  # runs inside queued / running pack jobs (their spec files list them)
-  case "$jname" in ovlm-pack-*) [ -f "$PACK_DIR/$jname.txt" ] && while read -r r _; do [ -n "$r" ] && PACKED[$r]="${QUEUED[$jname]}"; done < "$PACK_DIR/$jname.txt" ;; esac
+# runs and evaluations inside queued / running jobs (their spec files list them)
+declare -A TRAIN_JOB PACKED EVQ
+for jname in "${!QUEUED[@]}"; do
+  [ -f "$PACK_DIR/$jname.txt" ] || continue
+  case "$jname" in
+    ovlm-pack-*) while read -r r _; do [ -n "$r" ] && PACKED[$r]="${QUEUED[$jname]}"; done < "$PACK_DIR/$jname.txt" ;;
+    ovlm-eval-*) while read -r r v _; do [ -n "$r" ] && EVQ["$r|$v"]="${QUEUED[$jname]}"; done < "$PACK_DIR/$jname.txt" ;;
+  esac
 done
 cost_of() {  # relative cost of a run from its name (ms per step on one GH200: teacher ~260 + ~97 per 768-wide layer)
   if [[ "$1" =~ _L([0-9]+)_D([0-9]+)_ ]]; then echo $(( 2600 + BASH_REMATCH[1] * BASH_REMATCH[2] * 970 / 768 )); else echo 99999; fi
 }
-TODO=()
+# training: every run on one GPU, up to $PER_NODE runs per node job (run_pack.sbatch), longest runs packed together
+TODO=() RECIPES=() N_TRAINED=0 N_TQUEUED=0 N_RESUME=0
 for c in "${CONFIGS[@]}"; do
   NAME="${c%%|*}"; read -r -a OVR <<< "${c#*|}"
   for s in ${SEEDS//,/ }; do
     RUN="${NAME}_s${s}"
     if [ -f "$OUT/students/$RUN/student.safetensors" ]; then
-      echo "  done     $RUN (trained)" >&2; TRAIN_JOB[$RUN]=""
+      echo "  done     $RUN (trained)" >&2; TRAIN_JOB[$RUN]=""; N_TRAINED=$((N_TRAINED + 1))
     elif [ -n "${PACKED[$RUN]:-}" ]; then
-      echo "  queued   $RUN (pack job ${PACKED[$RUN]})" >&2; TRAIN_JOB[$RUN]="${PACKED[$RUN]}"
+      echo "  queued   $RUN (pack jobs ${PACKED[$RUN]})" >&2; TRAIN_JOB[$RUN]="${PACKED[$RUN]}"; N_TQUEUED=$((N_TQUEUED + 1))
     elif [ -n "${QUEUED[$RUN]:-}" ]; then
-      echo "  queued   $RUN (job ${QUEUED[$RUN]})" >&2; TRAIN_JOB[$RUN]="${QUEUED[$RUN]}"
+      echo "  queued   $RUN (jobs ${QUEUED[$RUN]})" >&2; TRAIN_JOB[$RUN]="${QUEUED[$RUN]}"; N_TQUEUED=$((N_TQUEUED + 1))
     else
+      CK="$(ls -t "$OUT/checkpoints/$RUN"/*.ckpt 2>/dev/null | head -1 || true)"
+      if [ -n "$CK" ]; then echo "  train    $RUN (resumes from $(basename "$CK"))" >&2; N_RESUME=$((N_RESUME + 1)); else echo "  train    $RUN (new)" >&2; fi
       TODO+=("$(cost_of "$NAME")|$RUN|run_distill.py ${OVR[*]} seed=$s ${EXTRA[*]:-}")
+      REF="${NAME%-random}_s0"; RF="$OUT/hydra/distill/$REF/.hydra/overrides.yaml"
+      if [ "$REF" != "$RUN" ]; then
+        if [ -f "$RF" ]; then RECIPES+=("$RUN|$REF|$RF|${OVR[*]} seed=$s ${EXTRA[*]:-}")
+        else echo "  note     $RUN: $REF has no saved overrides ($RF) to compare the recipe with" >&2; fi
+      fi
     fi
   done
 done
+# the recipe of every new run is its seed-0 teacher-initialised run's, but for seed / init / name
+RECIPE_PY=$(cat <<'PY'
+import sys
+IGNORED = {"seed", "student.init", "experiment_name", "resume_ckpt", "validate_at_start"}
+def overrides(path):
+    try:
+        import yaml
+        return [str(x) for x in (yaml.safe_load(open(path)) or [])]
+    except ImportError:  # Hydra writes a plain YAML list of strings
+        return [ln[2:].strip() for ln in open(path) if ln.startswith("- ")]
+def recipe(items):
+    return {k: v for k, _, v in (o.partition("=") for o in items) if k.lstrip("+~") not in IGNORED}
+bad = 0
+for line in sys.stdin:
+    run, ref, path, new = line.rstrip("\n").split("|", 3)
+    a, b = recipe(overrides(path)), recipe(new.split())
+    if a != b:
+        bad += 1
+        diff = "; ".join(f"{k}: {a.get(k, '<unset>')} -> {b.get(k, '<unset>')}" for k in sorted(set(a) | set(b)) if a.get(k) != b.get(k))
+        print(f"  RECIPE   {run} differs from {ref}: {diff}", file=sys.stderr)
+sys.exit(1 if bad else 0)
+PY
+)
+if [ ${#RECIPES[@]} -gt 0 ] && ! printf '%s\n' "${RECIPES[@]}" | python3 -c "$RECIPE_PY"; then
+  if [ -n "$DRY" ] || [ -n "$ALLOW_RECIPE" ]; then echo "  warning: the RECIPE lines above differ from their seed-0 runs" >&2
+  else echo "nothing submitted: the RECIPE lines above differ from their seed-0 runs (fix the overrides after --, or --allow-recipe-change)" >&2; exit 3; fi
+fi
+
+for v in "${!VLMS[@]}"; do  # teacher references (and the blind floor of the suite) in every VLM
+  TD="$(tdir "$v")"; TA=(--run_dir "$TD" --teacher --teacher_config "$v" --evals "$EVALS")
+  [ -z "$LMMS_TASKS" ] || TA+=(--lmms_tasks "$LMMS_TASKS")
+  if [ "$(evals_left "${TA[@]}" | awk -v d="$TD" '$1 == d { print $2 }')" = 0 ]; then
+    echo "  done     teacher reference ($TD)" >&2
+  else
+    sub "ovlm-eval-teacher-${v#gemma4_}" "$EVAL_TIME" "" scripts/trajectory_eval.py "${TA[@]}" --gpus 4 >/dev/null
+  fi
+done
+STAMP="$(date +%y%m%d-%H%M%S)-$$"
 if [ ${#TODO[@]} -gt 0 ]; then
   mapfile -t TODO < <(printf '%s\n' "${TODO[@]}" | sort -t'|' -k1,1nr)
-  STAMP="$(date +%y%m%d-%H%M%S)-$$"
   [ -n "$DRY" ] || mkdir -p "$PACK_DIR"
   for ((k = 0; k * PER_NODE < ${#TODO[@]}; k++)); do
     PN="ovlm-pack-${STUDY}-${STAMP}-$k"; SPEC="$PACK_DIR/$PN.txt"; members=()
@@ -217,17 +326,18 @@ if [ ${#TODO[@]} -gt 0 ]; then
       [ -n "$DRY" ] || echo "$RUN $CMD" >> "$SPEC"
     done
     if [ -n "$DRY" ]; then
-      id="<$PN>"; echo "  submit   $PN ($TIME, ${#members[@]} runs, one per GPU): ${members[*]}" >&2
+      id="<$PN>"; echo "  submit   $PN ($TIME, $RETRIES attempts, ${#members[@]} runs, one per GPU): ${members[*]}" >&2
     else
-      id=$(sbatch --parsable --account="$ACCOUNT" --time="$TIME" --job-name="$PN" --output="$SLURM_LOG_DIR/%x-%j.out" \
-        "$CODE/scripts/slurm/run_pack.sbatch" "$SPEC"); id="${id%%;*}"
-      echo "  submit   $PN -> job $id: ${members[*]} (logs: \$SLURM_LOG_DIR/<run>-$id.out)" >&2
+      id="$(chain "$PN" "$TIME" "" "$CODE/scripts/slurm/run_pack.sbatch" "$SPEC")"
+      echo "           runs: ${members[*]} (logs: \$SLURM_LOG_DIR/<run>-<job id>.out)" >&2
     fi
     for r in "${members[@]}"; do TRAIN_JOB[$r]="$id"; done
   done
 fi
-# evaluation of every run's trajectory, after its training
-patterns=()
+
+# evaluation of every run's trajectory, after its training; grouped by (training job, VLM, arguments), $PER_NODE runs per job
+declare -A GROUP GROUP_ARGS
+patterns=() GKEYS=() N_EDONE=0 N_EQUEUED=0 N_ESUBMIT=0
 for c in "${CONFIGS[@]}"; do
   NAME="${c%%|*}"; read -r -a OVR <<< "${c#*|}"
   RT="$TEACHER_CFG"; for o in "${OVR[@]}"; do case "$o" in teacher=*) RT="${o#teacher=}" ;; esac; done
@@ -235,24 +345,44 @@ for c in "${CONFIGS[@]}"; do
   for s in ${SEEDS//,/ }; do
     RUN="${NAME}_s${s}"; TR="$OUT/trajectories/$RUN"
     train="${TRAIN_JOB[$RUN]:-}"
-    n_steps=$(count "$TR" -maxdepth 1 -name 'step_*')
+    ST="$LMMS_STEPS"  # --first-seeds: the first export only on these seeds
+    if [ -n "$FIRST_SEEDS" ] && [[ ",$FIRST_SEEDS," != *",$s,"* ]]; then ST="$(echo ",$ST," | sed 's/,first,/,/g; s/^,//; s/,$//')"; fi
     for v in "${!VLMS[@]}"; do  # in its own VLM: E1 / E2 / E3 / suite; in another: E3 / suite (eval_vlm_<key>/)
-      if [ "$v" = "$RT" ]; then ED="eval"; EV="$EVALS"; JN="eval-$RUN"; VA=()
-      else ED="eval_vlm_$(key_of "$v")"; EV="$(echo ",$EVALS," | sed 's/,e1,/,/; s/,e2,/,/; s/^,//; s/,$//')"; JN="eval-${RUN}-in-${v#gemma4_}"
+      if [ "$v" = "$RT" ]; then EV="$EVALS"; VA=(); OLD="eval-$RUN"
+      else EV="$(echo ",$EVALS," | sed 's/,e1,/,/; s/,e2,/,/; s/^,//; s/,$//')"; OLD="eval-${RUN}-in-${v#gemma4_}"
         VA=(--vlm_id "$(vlm_of "$v")" --eval_tag "vlm_$(key_of "$v")"); fi
+      [ -n "$ST" ] || EV="$(echo ",$EV," | sed 's/,lmms,/,/; s/^,//; s/,$//')"
       [ -n "$EV" ] || continue
-      n_done=$(count "$TR" -path "*/$ED/e3/vizwiz_vqa_val/*" -name "*_results.json")
-      last="$(ls -d "$TR"/step_* 2>/dev/null | tail -1 || true)"
-      n_lmms=$([ -n "$last" ] && n_tasks "$last/$ED/lmms" || echo 0)
-      if [ -z "$train" ] && [ "$n_steps" -gt 0 ] && [ "$n_done" -eq "$n_steps" ] && { ! has_lmms || [ "$n_lmms" -ge "$SUITE_N" ]; }; then
-        echo "  done     $JN ($n_steps checkpoints evaluated)" >&2
-      else
-        sub "$JN" "$EVAL_TIME" "$train" scripts/trajectory_eval.py --run_dir "$TR" --teacher_config "$RT" \
-          --evals "$EV" --lmms_steps "$LMMS_STEPS" "${VA[@]}" --gpus 4 >/dev/null
+      ARGS=(--teacher_config "$RT" --evals "$EV" --lmms_steps "${ST:-last}" "${VA[@]}")
+      [ -z "$LMMS_TASKS" ] || ARGS+=(--lmms_tasks "$LMMS_TASKS")
+      q="${EVQ[$RUN|$v]:-${QUEUED[$OLD]:-}}"
+      if [ -n "$q" ]; then
+        echo "  queued   evaluation of $RUN in $v (jobs $q)" >&2; N_EQUEUED=$((N_EQUEUED + 1)); continue
       fi
+      if [ -z "$train" ] && [ -f "$OUT/students/$RUN/student.safetensors" ] \
+         && [ "$(evals_left --run_dir "$TR" "${ARGS[@]}" | awk -v d="$TR" '$1 == d { print $2 }')" = 0 ]; then
+        echo "  done     evaluation of $RUN in $v" >&2; N_EDONE=$((N_EDONE + 1)); continue
+      fi
+      key="$train|$v|${ARGS[*]}"
+      if [ -z "${GROUP[$key]+x}" ]; then GKEYS+=("$key"); GROUP_ARGS[$key]="$(printf '%q ' "${ARGS[@]}")"; fi
+      GROUP[$key]="${GROUP[$key]:-} $RUN"; N_ESUBMIT=$((N_ESUBMIT + 1))
     done
   done
 done
+g=0
+for key in "${GKEYS[@]}"; do
+  train="${key%%|*}"; rest="${key#*|}"; v="${rest%%|*}"
+  read -r -a RUNS <<< "${GROUP[$key]}"; eval "ARGS=(${GROUP_ARGS[$key]})"
+  for ((k = 0; k < ${#RUNS[@]}; k += PER_NODE)); do
+    EN="ovlm-eval-${STUDY}-${STAMP}-$g"; g=$((g + 1)); part=("${RUNS[@]:k:PER_NODE}"); dirs=()
+    for r in "${part[@]}"; do dirs+=("$OUT/trajectories/$r"); done
+    if [ -z "$DRY" ]; then mkdir -p "$PACK_DIR"; for r in "${part[@]}"; do echo "$r $v" >> "$PACK_DIR/$EN.txt"; done; fi
+    sub "$EN" "$EVAL_TIME" "$train" scripts/trajectory_eval.py --run_dir "${dirs[@]}" "${ARGS[@]}" --require_trained --gpus 4 >/dev/null
+    echo "           evaluates in $v: ${part[*]}" >&2
+  done
+done
+VERB="submitted"; [ -z "$DRY" ] || VERB="to submit"
+echo "training: $N_TRAINED trained, $N_TQUEUED queued, ${#TODO[@]} $VERB ($N_RESUME of them resume); evaluation (run x VLM): $N_EDONE done, $N_EQUEUED queued, $N_ESUBMIT $VERB" >&2
 [ ${#CONFIGS[@]} -gt 0 ] || exit 0
 if [ ${#PLOTS[@]} -eq 0 ]; then
   case "$STUDY" in depth) LAB='{L} layers'; ORD="L" ;; width) LAB='width {D}'; ORD="D" ;;

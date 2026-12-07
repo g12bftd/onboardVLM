@@ -169,6 +169,31 @@ def test_study_launcher_names_are_the_run_ids(study):
             assert float(cfg.data_module.collator.get("mixup_alpha", 0.0)) == 0.0
 
 
+def test_random_init_runs_differ_from_teacher_init_only_in_init_and_name():
+    """--init random: same configurations, student.init=random, own run ids; nothing else in the composed config changes."""
+    import subprocess
+
+    import onboard_vlm  # noqa: F401
+
+    env = {**os.environ, "ONBOARD_VLM_ROOT": "/nonexistent", "ONBOARD_VLM_OUT": "/nonexistent/out"}
+    sh = os.path.join(ROOT, "scripts", "slurm", "submit_shrink_study.sh")
+    lists = {i: [ln.split("|") for ln in subprocess.run(["bash", sh, "--study", "grid", "--init", i, "--list"], capture_output=True, text=True,
+                                                        env=env, check=True).stdout.split("\n") if ln] for i in ("teacher", "random")}
+    assert len(lists["random"]) == len(lists["teacher"]) == 20
+    for (tn, to), (rn, ro) in zip(lists["teacher"], lists["random"]):
+        assert rn == tn + "-random"
+        t = OmegaConf.to_container(_compose(to.split() + ["seed=1"]), resolve=True)
+        r = OmegaConf.to_container(_compose(ro.split() + ["seed=1"]), resolve=True)
+        assert r["run_id"] == f"{rn}_s1" and r["student"]["init"] == "random" and t["student"]["init"] == "teacher"
+
+        def flat(d, pre=""):
+            return {k2: v2 for k, v in d.items() for k2, v2 in (flat(v, f"{pre}{k}.").items() if isinstance(v, dict) else [(pre + k, v)])}
+
+        diff = {k for k in set(flat(t)) | set(flat(r)) if flat(t).get(k) != flat(r).get(k)}
+        # names and the paths built from the run id; everything else is the same
+        assert {k for k in diff if tn not in str(flat(t).get(k)) and rn not in str(flat(r).get(k))} == {"student.init"}, diff
+
+
 @pytest.mark.parametrize("objective", sorted(os.path.basename(p)[:-5] for p in glob.glob(os.path.join(CFG, "objective", "*.yaml"))))
 def test_objectives_build_their_losses(objective):
     """Each objective builds; relation-only intermediate terms come without projection heads (no unused DDP parameters)."""
