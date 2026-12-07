@@ -8,7 +8,7 @@ Each score is lmms-eval's own headline metric of the task (``onboard_vlm/eval/su
 file. ``~`` after a score: fewer questions than the full split (an ``--limit`` run); ``-``: not evaluated. ``params``:
 vision-encoder parameters of the export (``student_stats.json``; ``~`` = estimated from the size when missing).
 
-    python scripts/raw_scores.py                  # $ONBOARD_VLM_OUT; writes <root>/tables/raw_scores.csv
+    python scripts/raw_scores.py                  # $ONBOARD_VLM_OUT (scripts/paths.sh, sourced or not); writes <root>/tables/raw_scores.csv
     python scripts/raw_scores.py --tasks six --prefix lit_e2b_it_full280_mse_mx0.0_
 """
 
@@ -26,6 +26,7 @@ import sys
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 sys.path.insert(0, ROOT)
 from onboard_vlm.eval.suites import HEADLINE, task_list, to_100  # noqa: E402
+from onboard_vlm.utils.paths import project_env  # noqa: E402
 
 SHORT = {"textvqa_val": "TextVQA", "chartqa": "ChartQA", "pope": "POPE", "cv_bench_2d": "CVB-2D", "cv_bench_3d": "CVB-3D",
          "vizwiz_vqa_val": "VizWiz"}
@@ -51,14 +52,16 @@ def scores(root: str, tasks: list[str]) -> dict[str, tuple[float, int | None, in
 
 def main() -> None:
     p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    p.add_argument("--root", default=os.environ.get("ONBOARD_VLM_OUT", "./outputs"), help="output root ($ONBOARD_VLM_OUT)")
+    p.add_argument("--root", default=None, help="output root (default: $ONBOARD_VLM_OUT of scripts/paths.sh)")
     p.add_argument("--tasks", default="six", help="lmms-eval tasks or sets of suites.TASK_SETS, comma-separated")
     p.add_argument("--prefix", default="lit_e2b_it_full280_mse_mx0.0_", help="runs: <prefix>lr<lr>_L<n>_D<n>_x1-none[-random]_s<seed>")
     p.add_argument("--teacher", default="e2b", help="trajectories/_teacher_<key> holds the teacher and blind references")
     p.add_argument("--csv", default=None, help="default: <root>/tables/raw_scores.csv")
     a = p.parse_args()
     tasks = task_list(a.tasks)
-    out_root = a.root
+    out_root = a.root or project_env()["ONBOARD_VLM_OUT"]
+    if not os.path.isdir(out_root):
+        p.error(f"no output root {out_root} (--root)")
     T = os.path.join(out_root, "trajectories", f"_teacher_{a.teacher}", "eval")
 
     rows = []  # (group, model, init, snapshot, seed, scores)

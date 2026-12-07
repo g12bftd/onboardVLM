@@ -13,7 +13,7 @@
 * resumed     runs that were resumed from a checkpoint after a time limit or failure (INFO);
 * datasets    the Hugging Face dataset and cached revision of every task (INFO, for the paper).
 
-    python scripts/check_study.py                 # $ONBOARD_VLM_OUT; the 20-size grid, seeds 0-2, both inits
+    python scripts/check_study.py                 # $ONBOARD_VLM_OUT (scripts/paths.sh, sourced or not); the 20-size grid, seeds 0-2, both inits
     python scripts/check_study.py --depths 8 --widths 384 --seeds 0,1,2 --inits teacher
 """
 
@@ -32,6 +32,7 @@ sys.path.insert(0, os.path.join(ROOT, "scripts"))
 from compare_lmms_runs import compare, runs  # noqa: E402
 
 from onboard_vlm.eval.suites import task_list  # noqa: E402
+from onboard_vlm.utils.paths import project_env  # noqa: E402
 
 IGNORED = {"seed", "student.init", "experiment_name", "resume_ckpt", "validate_at_start"}
 RESULTS: list[str] = []
@@ -89,7 +90,7 @@ def check_runs(name: str, a: str, b: str, tasks: list[str], what: str) -> None:
 
 def main() -> None:
     p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    p.add_argument("--root", default=os.environ.get("ONBOARD_VLM_OUT", "./outputs"), help="output root ($ONBOARD_VLM_OUT)")
+    p.add_argument("--root", default=None, help="output root (default: $ONBOARD_VLM_OUT of scripts/paths.sh)")
     p.add_argument("--tasks", default="six")
     p.add_argument("--prefix", default="lit_e2b_it_full280_mse_mx0.0_lr0.001_")
     p.add_argument("--depths", default="2,4,8,12,16")
@@ -98,7 +99,10 @@ def main() -> None:
     p.add_argument("--inits", default="teacher,random")
     p.add_argument("--teacher", default="e2b")
     a = p.parse_args()
-    out, tasks = a.root, task_list(a.tasks)
+    env = dict(os.environ) if a.root else project_env()
+    out, tasks = a.root or env["ONBOARD_VLM_OUT"], task_list(a.tasks)
+    if not os.path.isdir(out):
+        p.error(f"no output root {out} (--root)")
     seeds = [int(s) for s in a.seeds.split(",")]
     sizes = [(int(L), int(D)) for L in a.depths.split(",") for D in a.widths.split(",")]
     teacher = os.path.join(out, "trajectories", f"_teacher_{a.teacher}", "eval", "lmms")
@@ -180,7 +184,7 @@ def main() -> None:
     report("INFO", "resumed", f"{len(resumed)} run(s) resumed from a checkpoint" + (f": {', '.join(resumed)}" if resumed else ""))
 
     # datasets: what lmms-eval loaded, and the revision in the Hugging Face cache
-    hub = os.path.join(os.environ.get("HF_HOME", os.path.expanduser("~/.cache/huggingface")), "hub")
+    hub = os.path.join(env.get("HF_HOME", os.path.expanduser("~/.cache/huggingface")), "hub")
     seen = {}
     for f in glob.glob(os.path.join(teacher, "**", "*_results.json"), recursive=True):
         try:

@@ -80,8 +80,10 @@ Every curve has a compute axis (images and soft tokens seen), and every checkpoi
 
 ## 5. Commands
 
+From the clone, with no setup: the launcher and the scripts below load `scripts/paths.sh` themselves
+(unless it was sourced), and the launcher runs its Python in the `onboardvlm` conda env.
+
 ```bash
-source scripts/paths.sh
 bash scripts/slurm/submit_shrink_study.sh --account <project> --study identity --dry-run -- allow_missing_sources=true
 bash scripts/slurm/submit_shrink_study.sh --account <project> --study identity -- allow_missing_sources=true
 bash scripts/slurm/submit_shrink_study.sh --account <project> --study depth -- allow_missing_sources=true

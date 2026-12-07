@@ -123,3 +123,19 @@ def test_trajectory_eval_trained_only_and_task_sets(tmp_path):
     assert f"{untrained}: 6 evaluations to run" in r.stdout  # without --require_trained it is evaluated; sets expand without repeats
     r = subprocess.run(base + ["--run_dir", str(untrained), "--require_trained"], capture_output=True, text=True)
     assert r.returncode != 0 and "not trained yet" in r.stdout + r.stderr
+
+
+def test_scripts_find_the_output_root_without_sourcing_paths(tmp_path):
+    out = study(tmp_path)
+    (tmp_path / "outputs").symlink_to(out)  # paths.sh: $ONBOARD_VLM_ROOT/outputs
+    env = {k: v for k, v in os.environ.items() if k not in ("ONBOARD_VLM_OUT", "HF_HOME")} | {"ONBOARD_VLM_ROOT": str(tmp_path)}
+    r = subprocess.run([sys.executable, os.path.join(ROOT, "scripts", "raw_scores.py")], capture_output=True, text=True, env=env)
+    assert r.returncode == 0, r.stderr
+    assert f"-> {tmp_path}/outputs/tables/raw_scores.csv" in r.stdout
+    r = subprocess.run([sys.executable, os.path.join(ROOT, "scripts", "check_study.py"), "--depths", "16", "--widths", "768", "--seeds", "0,1"],
+                       capture_output=True, text=True, env=env)
+    assert r.returncode == 0, r.stdout + r.stderr
+    assert f"@ ? (not in {tmp_path}/cache/huggingface/hub)" in r.stdout  # paths.sh's HF_HOME
+    r = subprocess.run([sys.executable, os.path.join(ROOT, "scripts", "raw_scores.py"), "--root", str(tmp_path / "missing")], capture_output=True,
+                       text=True)
+    assert r.returncode == 2 and "no output root" in r.stderr

@@ -137,6 +137,20 @@ def test_jobs_are_chains_of_attempts_and_evaluations_wait_for_training(tmp_path)
     assert "training: 1 trained, 2 queued, 0 submitted" in r.stderr and "evaluation (run x VLM): 1 done, 2 queued, 0 submitted" in r.stderr
 
 
+def test_launcher_loads_the_paths_itself_and_needs_a_usable_python(tmp_path):
+    env = {k: v for k, v in _env(tmp_path).items() if k not in ("ONBOARD_VLM_OUT", "SLURM_LOG_DIR")}  # paths.sh not sourced
+    cmd = ["bash", os.path.join(ROOT, "scripts", "slurm", "submit_shrink_study.sh"), "--study", "checks", "--status"]
+    r = subprocess.run(cmd, capture_output=True, text=True, env=env)
+    assert r.returncode == 0, r.stderr
+    assert f"{tmp_path}/outputs/lmms_eval/dummy/yes" in r.stderr  # paths.sh: $ONBOARD_VLM_ROOT/outputs
+    py = tmp_path / "oldpy"
+    py.mkdir()
+    (py / "python3").write_text("#!/bin/bash\nexit 1\n")  # e.g. the system python3 of a login node, too old for the code
+    (py / "python3").chmod(0o755)
+    r = subprocess.run(cmd, capture_output=True, text=True, env={**env, "PATH": f"{py}:/usr/bin:/bin"})
+    assert r.returncode == 2 and "no usable Python" in r.stderr
+
+
 def test_checks_study_submits_what_is_missing(tmp_path):
     d = tmp_path / "out" / "lmms_eval" / "dummy" / "yes" / "m"
     d.mkdir(parents=True)

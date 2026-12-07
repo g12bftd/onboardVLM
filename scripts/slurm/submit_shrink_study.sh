@@ -4,8 +4,8 @@
 # evaluation of its trajectory exports (scripts/trajectory_eval.py: E1 / E2 / E3 on every export, the full general suite on the
 # last), plus the teacher references (and the blind floor of the general suite) in every VLM involved.
 # Prints the plot and table commands at the end. The order of the studies: docs/methods.md ("Building up").
+# Loads scripts/paths.sh itself (unless $ONBOARD_VLM_OUT is set) and runs its Python with the onboardvlm conda env.
 #
-#   source scripts/paths.sh
 #   bash scripts/slurm/submit_shrink_study.sh --account <project> --study <study> [--seeds 0,1,2] [--dry-run] [-- <hydra overrides>]
 #
 # Every run starts from the simplest recipe (+experiment=lit/base): student 8 x 768 from the teacher (--student),
@@ -49,7 +49,7 @@
 # finished evaluations are skipped, queued or running jobs of the same name are reused. Overrides after `--` go to
 # every training run (e.g. -- allow_missing_sources=true). --list prints "<run name>|<overrides>" per configuration.
 set -euo pipefail
-: "${ONBOARD_VLM_ROOT:?run 'source scripts/paths.sh' first}"
+[ -n "${ONBOARD_VLM_OUT:-}" ] || source "$(cd "$(dirname "$0")/.." && pwd)/paths.sh" >/dev/null  # the paths, unless already sourced
 ACCOUNT="" STUDY="" SEEDS="0,1,2" TIME="24:00:00" EVAL_TIME="24:00:00" DRY="" LIST="" TEACHER_CFG="gemma4_e2b"
 LIT_STUDENT="8 768" LIT_OBJECTIVE="mse" LIT_INPUT="full280" LIT_LR="0.001" MD_SCALE="1.0" LMMS_STEPS="last" EVALS="e1,e2,e3,lmms"
 EVAL_VLMS="" ONLY="*" DEPTHS="2 4 8 12 16" WIDTHS="256 384 512 768" PER_NODE=4
@@ -96,6 +96,11 @@ OUT="$ONBOARD_VLM_OUT"
 ME="${USER:-$(id -un)}"
 if [ -z "${CONDA_BASE:-}" ] && [ -n "${CONDA_EXE:-}" ]; then CONDA_BASE="$(cd "$(dirname "$CONDA_EXE")/.." && pwd)"; fi
 export CONDA_BASE="${CONDA_BASE:-$ONBOARD_VLM_ROOT/miniforge3}" ONBOARD_VLM_ENV="${ONBOARD_VLM_ENV:-onboardvlm}"
+# the launcher's own Python (dry runs, task sets, the recipe guard): the env's, else python3 on PATH, checked once
+PY="$CONDA_BASE/envs/$ONBOARD_VLM_ENV/bin/python"; [ -x "$PY" ] || PY="$(command -v python3 || true)"
+if [ -z "$PY" ] || ! PYTHONPATH="$CODE" "$PY" -c "import sys; assert sys.version_info >= (3, 9); import onboard_vlm.eval.suites" 2>/dev/null; then
+  echo "no usable Python: neither $CONDA_BASE/envs/$ONBOARD_VLM_ENV/bin/python nor python3 >= 3.9 (conda activate onboardvlm)" >&2; exit 2
+fi
 
 cfg_of() { case "$1" in gemma4_*) echo "$1" ;; *) echo "gemma4_$1" ;; esac; }   # e4b -> gemma4_e4b
 key_of() { case "$1" in gemma4_e2b) echo e2b_it ;; gemma4_e4b) echo e4b_it ;; *) echo "${1#gemma4_}" ;; esac; }   # = teacher.key
@@ -186,11 +191,11 @@ sub() {  # sub <job-name> <time> <job ids to wait for, or ""> <args for run.sbat
   chain "$name" "$time" "$dep" "$JOB" "$@"
 }
 evals_left() {  # evals_left <trajectory_eval.py args...>: "<run dir> <evaluations still to run>" per run it would evaluate
-  python3 "$CODE/scripts/trajectory_eval.py" "$@" --lmms_python dry --dry_run 2>/dev/null \
+  "$PY" "$CODE/scripts/trajectory_eval.py" "$@" --lmms_python dry --dry_run 2>/dev/null \
     | sed -n 's/^\[trajectory_eval\] \(.*\): \([0-9][0-9]*\) evaluations to run (.*$/\1 \2/p' || true
 }
 missing_tasks() {  # missing_tasks <lmms-eval output dir> <tasks, comma-separated>: the tasks without a result there
-  python3 - "$1" "$2" <<'PY'
+  "$PY" - "$1" "$2" <<'PY'
 import glob, json, os, sys
 have = set()
 for p in glob.glob(os.path.join(sys.argv[1], "**", "*_results.json"), recursive=True):
@@ -205,7 +210,7 @@ tdir() { echo "$OUT/trajectories/_teacher_${1#gemma4_}"; }
 PACK_DIR="${SLURM_LOG_DIR:-$OUT/slurm}/packs"
 
 if [ "$STUDY" = checks ]; then  # constant answers and lmms-eval's own Gemma 4: what check_study.py compares with
-  TASKS="$(python3 -c "import sys; sys.path.insert(0, sys.argv[1]); from onboard_vlm.eval.suites import task_list; print(','.join(task_list(sys.argv[2])))" "$CODE" "${LMMS_TASKS:-six}")"
+  TASKS="$("$PY" -c "import sys; sys.path.insert(0, sys.argv[1]); from onboard_vlm.eval.suites import task_list; print(','.join(task_list(sys.argv[2])))" "$CODE" "${LMMS_TASKS:-six}")"
   echo "study 'checks' on $TASKS (${DRY:+dry run, }outputs in $OUT/lmms_eval)" >&2
   D="$OUT/lmms_eval/dummy"
   for spec in "yes:pope,vizwiz_vqa_val,textvqa_val,chartqa" "no:pope,vizwiz_vqa_val,textvqa_val,chartqa" "unanswerable:vizwiz_vqa_val" \
@@ -226,7 +231,7 @@ if [ "$STUDY" = checks ]; then  # constant answers and lmms-eval's own Gemma 4: 
     echo "  done     lmms-eval's gemma4 on every question ($C)" >&2
   else  # lmms-eval's loader takes no revision: the pinned snapshot of the teacher's checkpoint, by path
     if [ -n "$DRY" ]; then P="<pinned google/gemma-4-E2B-it snapshot>"; else
-      P="$(python3 -c "from huggingface_hub import snapshot_download; from onboard_vlm.teachers.gemma4 import resolve_revision as r; m = 'google/gemma-4-E2B-it'; print(snapshot_download(m, revision=r(m, None)))")"
+      P="$(PYTHONPATH="$CODE" "$PY" -c "from huggingface_hub import snapshot_download; from onboard_vlm.teachers.gemma4 import resolve_revision as r; m = 'google/gemma-4-E2B-it'; print(snapshot_download(m, revision=r(m, None)))")"
     fi
     ONBOARD_VLM_ENV=onboardvlm-lmms sub ovlm-control-gemma4 04:00:00 "" run_lmms_eval.py --model gemma4 \
       --model_args "pretrained=$P,max_soft_tokens=280" --tasks "$left" --batch_size 1 --log_samples --output_path "$C" >/dev/null
@@ -301,7 +306,7 @@ for line in sys.stdin:
 sys.exit(1 if bad else 0)
 PY
 )
-if [ ${#RECIPES[@]} -gt 0 ] && ! printf '%s\n' "${RECIPES[@]}" | python3 -c "$RECIPE_PY"; then
+if [ ${#RECIPES[@]} -gt 0 ] && ! printf '%s\n' "${RECIPES[@]}" | "$PY" -c "$RECIPE_PY"; then
   if [ -n "$DRY" ] || [ -n "$ALLOW_RECIPE" ]; then echo "  warning: the RECIPE lines above differ from their seed-0 runs" >&2
   else echo "nothing submitted: the RECIPE lines above differ from their seed-0 runs (fix the overrides after --, or --allow-recipe-change)" >&2; exit 3; fi
 fi
