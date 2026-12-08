@@ -54,17 +54,36 @@ HEAT = ["#cce3fd", "#9dc8f7", "#6aabf1", "#338ced", "#2370cd", "#1757ac", "#0e3d
 TEXT, TEXT2, GRID = "#191919", "#666666", "#e6e6e6"
 # paper sizing: total figure width in inches (NeurIPS text width 5.5; ICML full width 6.75, column 3.25), fonts in pt
 PAPER = {"width": 5.5, "title": 7.5, "label": 7, "tick": 6, "legend": 7, "note": 6}
-TRAIN_PANELS = [("train/total", "training loss (total)"), ("diag/grad_norm", "gradient norm (pre-clip)"),
+TRAIN_PANELS = [("train/total", "training loss (total, training batches)"), ("diag/grad_norm", "gradient norm (pre-clip)"),
                 ("diag/grad_clipped", "fraction of steps clipped"), ("diag/update_ratio", "update ratio ||dθ|| / ||θ||"),
                 ("lr", "learning rate"), ("diag/images_per_s", "throughput (images / s)")]
 
 NAMES = [  # experiment names of the studies -> label fields
     re.compile(r"shrink_(?:(?P<teacher>e\db_(?:it|base))_)?(?:(?P<inp>full280|full|aspect|crop)_(?P<obj>[A-Za-z_]+?)"
                r"(?:_w(?P<w>[\d.e+-]+))?_lr(?P<lr>[\d.e+-]+)_)?L(?P<L>\d+)_D(?P<D>\d+)_(?P<init>[a-z]+)_(?P<ls>[^-]+)-(?P<ws>.+)$"),
-    re.compile(r"lit_(?:(?P<teacher>e\db_(?:it|base))_)?(?:(?P<inp>full280|full|aspect|crop)_)?(?P<obj>[A-Za-z_]+?)"
+    re.compile(r"lit_(?:(?P<teacher>e\db_(?:it|base)(?:_w8a8)?)_)?(?:(?P<inp>full280|full|aspect|crop)_)?(?P<obj>[A-Za-z_]+?)"
                r"(?:_w(?P<w>[\d.e+-]+))?_mx(?P<mx>[\d.]+)(?:_lr(?P<lr>[\d.e+-]+))?_L(?P<L>\d+)_D(?P<D>\d+)"
-               r"_x(?P<k>\d+)-(?P<tr>[a-z]+)$"),
+               r"_x(?P<k>\d+)-(?P<tr>[a-z]+)(?:-(?P<var>random|w8a8qat|w8a8ptq|mezo|mezonh|ridge))?$"),
 ]
+VARIANT_FIELDS = {  # run-name suffix -> derived label fields (init, student precision, training method)
+    None: ("teacher", "fp", "backprop"), "random": ("random", "fp", "backprop"), "w8a8qat": ("teacher", "w8a8 QAT", "backprop"),
+    "w8a8ptq": ("teacher", "w8a8 PTQ", "backprop"), "mezo": ("teacher", "fp", "MeZO"), "mezonh": ("teacher", "fp", "MeZO norms+head"),
+    "ridge": ("teacher", "fp", "ridge head"),
+}
+
+
+def name_fields(config: str) -> dict:
+    """Label fields of an experiment name ({} when no pattern matches): the name's own fields, and for lit runs
+    ``init``, ``sprec`` (student precision), ``method`` and ``tprec`` (teacher precision) from its suffix / teacher."""
+    nm = next((m for rx in NAMES if (m := rx.match(config))), None)
+    if nm is None:
+        return {}
+    fields = {k: _num(v) for k, v in nm.groupdict().items() if v is not None}
+    if config.startswith("lit_"):
+        fields["init"], fields["sprec"], fields["method"] = VARIANT_FIELDS[nm.group("var")]
+        fields["tprec"] = "w8a8" if str(fields.get("teacher", "")).endswith("_w8a8") else "fp"
+        fields.setdefault("var", "")
+    return fields
 SEED = re.compile(r"_(?P<tag>s\d+(?:_i\d+_d\d+)?)$")
 # E3: lmms-eval tasks on their fixed first-N subset (trajectory_eval.py --e3_items), lmms-eval's own scores (0-100)
 E3 = {"textvqa_val": "TextVQA val (lmms-eval, fixed subset)", "vizwiz_vqa_val": "VizWiz-VQA val (lmms-eval, fixed subset)"}
@@ -185,13 +204,13 @@ def find_runs(root: str, patterns: list[str], tag: str, vlm: str | None = None) 
         config = rid[: m.start()]
         if not any(fnmatch.fnmatch(config, p) for p in patterns):
             continue
-        nm = next((m for rx in NAMES if (m := rx.match(config))), None)
-        fields = {k: _num(v) for k, v in nm.groupdict().items() if v is not None} if nm else {}
+        fields = name_fields(config)
         mc = os.path.join(root, "logs", tag, rid, "metrics.csv")
         run = Run(rid, config, fields, traj, mc if os.path.isfile(mc) else None)
         if run.metrics_csv:
             run.curves = load_curves(run.metrics_csv)
-        e3_dir = "eval" if vlm is None or fields.get("teacher", "e2b_it") == vlm else f"eval_vlm_{vlm}"
+        own = str(fields.get("teacher", "e2b_it")).removesuffix("_w8a8")  # a W8A8 teacher's runs are evaluated in its own VLM
+        e3_dir = "eval" if vlm is None or own == vlm else f"eval_vlm_{vlm}"
         run.points = [load_point(s, e3_dir) for s in sorted(glob.glob(os.path.join(traj, "step_*")))
                       if os.path.isfile(os.path.join(s, "trajectory.json"))]
         runs.append(run)
@@ -582,7 +601,7 @@ def main() -> None:
     p.add_argument("--runs", nargs="+", required=True, help="experiment-name globs (all seeds of each are used)")
     p.add_argument("--out", required=True)
     p.add_argument("--label", default="{L} layers x {D}", help="series label from the fields of the name: L, D, init, ls, ws "
-                   "(shrink_*) or obj, w, mx, L, D, k, tr (lit_*), and teacher, inp, lr (both)")
+                   "(shrink_*) or obj, w, mx, L, D, k, tr, init, sprec, tprec, method (lit_*), and teacher, inp, lr (both)")
     p.add_argument("--order", default=None, help="numeric field that orders the series (one hue, light -> dark)")
     p.add_argument("--teacher_dir", default=None, help="trajectory_eval.py --teacher output (reference lines)")
     p.add_argument("--vlm", default=None, help="E3 / general suite measured in this VLM (e2b_it | e4b_it): a run distilled for "
@@ -629,12 +648,12 @@ def main() -> None:
     smooth = lambda r, k: ema(curve_getter(r, k), a.smooth)  # noqa: E731
     panel_figure(os.path.join(a.out, "curves_training"), TRAIN_PANELS, groups, keys, colors, smooth, xlabel="images seen (M)")
     panel_figure(os.path.join(a.out, "curves_loss_terms"), [(t, f"training loss: {t[6:]}") for t in terms], groups, keys, colors, smooth)
-    panel_figure(os.path.join(a.out, "curves_fidelity"), [(f"val/{k}", t) for k, t in FIDELITY_PANELS], groups, keys, colors, curve_getter)
+    panel_figure(os.path.join(a.out, "curves_fidelity"), [(f"val/{k}", f"val {t}") for k, t in FIDELITY_PANELS], groups, keys, colors, curve_getter)
     budgets = sorted({int(m.group(1)) for r in runs for c in r.curves if (m := re.match(r"val/b(\d+)/fid_lm_cos$", c))})
-    panel_figure(os.path.join(a.out, "curves_budgets"), [(f"val/b{b}/fid_lm_cos", f"LM-space cosine, {b} tokens") for b in budgets],
+    panel_figure(os.path.join(a.out, "curves_budgets"), [(f"val/b{b}/fid_lm_cos", f"val LM-space cosine, {b} tokens") for b in budgets],
                  groups, keys, colors, curve_getter)
     vgroups = sorted({m.group(1) for r in runs for c in r.curves if (m := re.match(r"val/([a-z_]+)/fid_lm_cos$", c)) and not m.group(1).startswith("b")})
-    panel_figure(os.path.join(a.out, "curves_groups"), [(f"val/{g}/fid_lm_cos", f"LM-space cosine, {g}") for g in vgroups],
+    panel_figure(os.path.join(a.out, "curves_groups"), [(f"val/{g}/fid_lm_cos", f"val LM-space cosine, {g}") for g in vgroups],
                  groups, keys, colors, curve_getter)
     e1 = sorted({k for r in runs for pt in r.points for k in pt if k.startswith("e1/") and k.endswith(("lm_cos", "lm_mse", "cka"))})
     panel_figure(os.path.join(a.out, "trajectory_e1"), [(k, "held-out " + k[len("e1/ood/"):].replace("/", " ")) for k in e1],

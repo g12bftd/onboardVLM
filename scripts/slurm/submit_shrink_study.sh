@@ -25,10 +25,29 @@
 #               16 x 768 is the teacher itself = the identity check), from the teacher, with the current recipe
 #   depth / width   one row / column of it (--student gives the other size); init: teacher vs random init (8 x 384)
 #
+#   quant       quantization (docs/quantization.md), at --sizes (default 16x768,12x512,8x384,4x256), teacher init: the
+#               cartesian product (floating-point | W8A8 teacher) x (floating-point | W8A8 student). The W8A8 teacher is
+#               Google's own W8A8 vision tower (--teacher <t>_w8a8, e.g. gemma4_e2b_w8a8), W8A8 students are trained
+#               with QAT (student.quant=w8a8, runs <name>-w8a8qat); the floating-point students of both teachers are
+#               also quantized after training (PTQ, scripts/ptq_export.py, runs <name>-w8a8ptq: no training). The
+#               floating-point teacher -> floating-point student runs are the grid's (skipped when trained). Also: the
+#               W8A8 teacher's check on corpus val images (scripts/check_quant_teacher.py) and Google's whole on-device
+#               model on the benchmarks (the -qat-mobile checkpoint through lmms-eval's Gemma 4 code path, a reference row).
+#   memory      no training: the memory of every vision encoder of --depths x --widths on one GPU (scripts/vision_memory.py:
+#               parameters, weight bytes in bf16 and in Google's W8A8 format, peak activation memory at every token
+#               budget with sdpa and eager attention) -> $ONBOARD_VLM_OUT/tables/vision_memory.{json,csv,md}
+#   zo_lr       distillation without backpropagation (docs/no_backprop.md): MeZO's learning rate (zeroth-order SGD, two
+#               forward passes per step, Malladi et al. 2023) over --zo-lrs (default 0.01,0.001,0.0001,0.00001,0.000001),
+#               all parameters (<name>-mezo) and RMSNorm scales + output head only (<name>-mezonh), at --sizes (default
+#               8x384), one seed, not evaluated on benchmarks: choose on the validation split (scripts/val_summary.py), then
+#   zo          at --sizes (default 12x512,8x384,4x256; teacher init): backpropagation (the grid's runs), MeZO and MeZO
+#               norms+head at --zo-lr / --zo-lr-nh, and the output head fitted in closed form (ridge, <name>-ridge; one
+#               pass over the same 1M images, no optimizer)
 #   checks      no training: what the scores are checked against (scripts/check_study.py reads them): every benchmark
 #               of --lmms-tasks (default: six) answered with a constant (lmms-eval's dummy model: yes, no,
 #               unanswerable, A-D) and lmms-eval's own Gemma 4 on every question (the harness check)
 #
+# --quant w8a8 (studies built from lit/base): the same configurations with a W8A8 student trained with QAT (<name>-w8a8qat).
 # --init random (studies built from lit/base, e.g. grid): the same configurations with a randomly initialised student
 # (student.init=random), named <name>-random_s<seed>. Before training, every new run's overrides are compared with
 # those of the seed-0, teacher-initialised run of its configuration (its .hydra/overrides.yaml): they may differ only in
@@ -50,10 +69,11 @@
 # every training run (e.g. -- allow_missing_sources=true). --list prints "<run name>|<overrides>" per configuration.
 set -euo pipefail
 [ -n "${ONBOARD_VLM_OUT:-}" ] || source "$(cd "$(dirname "$0")/.." && pwd)/paths.sh" >/dev/null  # the paths, unless already sourced
-ACCOUNT="" STUDY="" SEEDS="0,1,2" TIME="24:00:00" EVAL_TIME="24:00:00" DRY="" LIST="" TEACHER_CFG="gemma4_e2b"
+ACCOUNT="" STUDY="" SEEDS="" TIME="24:00:00" EVAL_TIME="24:00:00" DRY="" LIST="" TEACHER_CFG="gemma4_e2b"
 LIT_STUDENT="8 768" LIT_OBJECTIVE="mse" LIT_INPUT="full280" LIT_LR="0.001" MD_SCALE="1.0" LMMS_STEPS="last" EVALS="e1,e2,e3,lmms"
 EVAL_VLMS="" ONLY="*" DEPTHS="2 4 8 12 16" WIDTHS="256 384 512 768" PER_NODE=4
-LIT_INIT="teacher" RETRIES=3 LMMS_TASKS="" FIRST_SEEDS="" ALLOW_RECIPE=""
+LIT_INIT="teacher" RETRIES=3 LMMS_TASKS="" FIRST_SEEDS="" ALLOW_RECIPE="" LIT_QUANT="none" SIZES=""
+ZO_LRS="0.01 0.001 0.0001 0.00001 0.000001" ZO_LR="" ZO_LR_NH=""
 EXTRA=()
 while [ $# -gt 0 ]; do
   case "$1" in
@@ -76,6 +96,11 @@ while [ $# -gt 0 ]; do
     --lmms-steps) LMMS_STEPS="$2"; shift 2 ;;        # exports that get the full general suite: last | first,last | all
     --per-node) PER_NODE="$2"; shift 2 ;;            # training runs per node job, one per GPU (default 4)
     --init) LIT_INIT="$2"; shift 2 ;;                # teacher | random: the student's initialisation (lit/base studies)
+    --quant) LIT_QUANT="$2"; shift 2 ;;              # none | w8a8: the student's precision (lit/base studies; w8a8 = QAT)
+    --sizes) SIZES="${2//,/ }"; shift 2 ;;           # quant / zo / zo_lr studies: <layers>x<width>, comma-separated
+    --zo-lrs) ZO_LRS="${2//,/ }"; shift 2 ;;         # zo_lr study: MeZO learning rates, decimals
+    --zo-lr) ZO_LR="$2"; shift 2 ;;                  # zo study: MeZO's learning rate (all parameters), a decimal
+    --zo-lr-nh) ZO_LR_NH="$2"; shift 2 ;;            # zo study: MeZO's learning rate (norms + head; default --zo-lr)
     --retries) RETRIES="$2"; shift 2 ;;              # attempts per job (afternotok chain; default 3)
     --lmms-tasks) LMMS_TASKS="$2"; shift 2 ;;        # suite benchmarks: lmms-eval task names or sets (six), comma-separated
     --first-seeds) FIRST_SEEDS="$2"; shift 2 ;;      # seeds whose first export gets the suite (default: every seed)
@@ -88,6 +113,12 @@ while [ $# -gt 0 ]; do
 done
 [ -n "$ACCOUNT" ] || [ -n "$DRY" ] || { echo "--account <project> is required" >&2; exit 2; }
 case "$LIT_INIT" in teacher|random) ;; *) echo "--init teacher | random" >&2; exit 2 ;; esac
+case "$LIT_QUANT" in none|w8a8) ;; *) echo "--quant none | w8a8" >&2; exit 2 ;; esac
+[ "$LIT_QUANT" = none ] || [ "$LIT_INIT" = teacher ] || { echo "--quant w8a8 needs Gemma 4's activation ranges: teacher init (no --init random)" >&2; exit 2; }
+[ -n "$SEEDS" ] || case "$STUDY" in zo_lr) SEEDS="0" ;; *) SEEDS="0,1,2" ;; esac  # zo_lr: a selection study, one seed
+[ -n "$SIZES" ] || case "$STUDY" in zo) SIZES="12x512 8x384 4x256" ;; zo_lr) SIZES="8x384" ;; *) SIZES="16x768 12x512 8x384 4x256" ;; esac
+for z in $SIZES; do [[ "$z" =~ ^[0-9]+x[0-9]+$ ]] || { echo "--sizes <layers>x<width>,... (got $z)" >&2; exit 2; }; done
+for v in $ZO_LRS $ZO_LR $ZO_LR_NH; do [[ "$v" =~ ^[0-9]*\.[0-9]+$ ]] || { echo "MeZO learning rates are decimals, e.g. 0.0001 (got $v)" >&2; exit 2; }; done
 [[ "$RETRIES" =~ ^[1-9][0-9]*$ ]] || { echo "--retries <attempts, at least 1>" >&2; exit 2; }
 CODE="$(cd "$(dirname "$0")/../.." && pwd)"
 export ONBOARD_VLM_CODE="$CODE"
@@ -103,8 +134,8 @@ if [ -z "$PY" ] || ! PYTHONPATH="$CODE" "$PY" -c "import sys; assert sys.version
 fi
 
 cfg_of() { case "$1" in gemma4_*) echo "$1" ;; *) echo "gemma4_$1" ;; esac; }   # e4b -> gemma4_e4b
-key_of() { case "$1" in gemma4_e2b) echo e2b_it ;; gemma4_e4b) echo e4b_it ;; *) echo "${1#gemma4_}" ;; esac; }   # = teacher.key
-vlm_of() { case "$1" in gemma4_e4b|gemma4_e4b_base) echo google/gemma-4-E4B-it ;; *) echo google/gemma-4-E2B-it ;; esac; }
+key_of() { case "$1" in gemma4_e2b|gemma4_e4b) echo "${1#gemma4_}_it" ;; gemma4_e2b_w8a8|gemma4_e4b_w8a8) echo "${1:7:3}_it_w8a8" ;; *) echo "${1#gemma4_}" ;; esac; }   # = teacher.key
+vlm_of() { case "$1" in gemma4_e4b|gemma4_e4b_base|gemma4_e4b_w8a8) echo google/gemma-4-E4B-it ;; *) echo google/gemma-4-E2B-it ;; esac; }
 TEACHER_CFG="$(cfg_of "$TEACHER_CFG")"
 
 # configurations: "<run name>|<hydra overrides>"; the name is the experiment_name the overrides produce (tests check it)
@@ -113,14 +144,25 @@ shrink() {  # shrink <layers> <width> <init> <layer_selection> <width_selection>
   local t="${T:-$TEACHER_CFG}" in="${IN:-$LIT_INPUT}" obj="${OBJ:-$LIT_OBJECTIVE}" lr="${LR:-$LIT_LR}" m; m="$(mdo "${OBJ:-$LIT_OBJECTIVE}")"
   echo "shrink_$(key_of "$t")_${in}_${obj}${m%%|*}_lr${lr}_L$1_D$2_$3_$4-$5|+experiment=shrink/base teacher=$t input=$in objective=$obj task.optimizer.lr=$lr student.num_hidden_layers=$1 student.hidden_size=$2 student.init=$3 student.layer_selection=$4 student.width_selection=$5 ${m#*|}"
 }
-lit() {  # lit <objective> <mixup alpha> <layers> <width> <share_every> <share_transform> [md scale]   (env: T, IN, LR)
-  local t="${T:-$TEACHER_CFG}" in="${IN:-$LIT_INPUT}" lr="${LR:-$LIT_LR}" m; m="$(mdo "$1" "${7:-}")"
+lit() {  # lit <objective> <mixup alpha> <layers> <width> <share_every> <share_transform> [md scale]   (env: T, IN, LR, Q, Z)
+  local t="${T:-$TEACHER_CFG}" in="${IN:-$LIT_INPUT}" lr="${LR:-$LIT_LR}" q="${Q:-$LIT_QUANT}" z="${Z:-}" m; m="$(mdo "$1" "${7:-}")"
   local n="lit_$(key_of "$t")_${in}_$1${m%%|*}_mx$2_lr${lr}_L$3_D$4_x$5-$6" o="" mo="${m#*|}"
-  # random init: lit/base's experiment_name has no init field, so the name (and run_id) is set explicitly
-  if [ "$LIT_INIT" = random ]; then n+="-random"; o=" student.init=random experiment_name=$n"; fi
+  # random init / W8A8 student: lit/base's experiment_name has neither field, so the name (and run_id) is set explicitly
+  if [ "$LIT_INIT" = random ]; then n+="-random"; o+=" student.init=random"; fi
+  if [ "$q" = w8a8 ]; then n+="-w8a8qat"; o+=" student.quant=w8a8"; fi
+  case "$z" in  # without backpropagation (onboard_vlm/distill/zeroth_order.py); Lightning's manual optimization: no clipping
+    mezo) n+="-mezo"; o+=" +task.optimizer.method=mezo +task.optimizer.name=sgd trainer.gradient_clip_val=null" ;;
+    mezonh) n+="-mezonh"; o+=" +task.optimizer.method=mezo +task.optimizer.name=sgd +task.optimizer.zo_params=norms_head trainer.gradient_clip_val=null" ;;
+    ridge) n+="-ridge"; o+=" +task.optimizer.method=ridge_head trainer.gradient_clip_val=null trainer.check_val_every_n_epoch=10 trainer.val_check_interval=1.0 +callbacks.trajectory.fractions=[0.0,1.0]" ;;
+  esac
+  [ -z "$o" ] || o+=" experiment_name=$n"
   echo "$n|+experiment=lit/base teacher=$t input=$in objective=$1 data_module.collator.mixup_alpha=$2 task.optimizer.lr=$lr student.num_hidden_layers=$3 student.hidden_size=$4 student.share_every=$5 student.share_transform=$6${mo:+ $mo}$o"
 }
 names() { local n=""; for i in "$@"; do n+="${CONFIGS[$i]%%|*} "; done; echo "${n% }"; }
+ptq() {  # ptq <configuration>: its floating-point student quantized after training (no training): "<name>-w8a8ptq|ptq:<name> teacher=<t>"
+  local n="${1%%|*}" t; t="$(echo " ${1#*|} " | sed -n 's/.* teacher=\([^ ]*\) .*/\1/p')"
+  echo "${n}-w8a8ptq|ptq:$n teacher=$t"
+}
 read -r SL SD <<< "$LIT_STUDENT"
 O="$LIT_OBJECTIVE"
 PLOTS=()  # "<plot dir>|<label>|<order>|<run names...>"
@@ -160,8 +202,29 @@ case "$STUDY" in
   depth) CONFIGS=(); for L in $DEPTHS; do CONFIGS+=("$(lit "$O" 0.0 "$L" "${SD}" 1 none)"); done ;;
   width) CONFIGS=(); for D in $WIDTHS; do CONFIGS+=("$(lit "$O" 0.0 "$SL" "$D" 1 none)"); done ;;
   init) CONFIGS=("$(shrink 8 384 teacher uniform uniform)" "$(shrink 8 384 teacher first first)" "$(shrink 8 384 random uniform uniform)") ;;
-  checks) CONFIGS=() ;;
-  *) echo "--study references | checks | identity | lr | target | input | objective | md_scale | mixup | multiplex | depth | width | init | grid" >&2; exit 2 ;;
+  quant)  # (fp | W8A8 teacher) x (fp | W8A8 student, QAT), and PTQ of both teachers' fp students, at --sizes
+    [ "$LIT_INIT" = teacher ] && [ "$LIT_QUANT" = none ] || { echo "--study quant: teacher init, and the conditions are built in (no --init / --quant)" >&2; exit 2; }
+    TQ="${TEACHER_CFG}_w8a8"; [ -f "$CODE/config/teacher/$TQ.yaml" ] || { echo "no W8A8 teacher config/teacher/$TQ.yaml for --teacher $TEACHER_CFG" >&2; exit 2; }
+    CONFIGS=()
+    for z in $SIZES; do L="${z%x*}"; D="${z#*x}"
+      a="$(lit "$O" 0.0 "$L" "$D" 1 none)"; b="$(T=$TQ lit "$O" 0.0 "$L" "$D" 1 none)"
+      CONFIGS+=("$a" "$(Q=w8a8 lit "$O" 0.0 "$L" "$D" 1 none)" "$b" "$(T=$TQ Q=w8a8 lit "$O" 0.0 "$L" "$D" 1 none)" "$(ptq "$a")" "$(ptq "$b")")
+    done ;;
+  zo_lr)  # MeZO's learning rate, all parameters and norms + head, at --sizes
+    [ "$LIT_INIT" = teacher ] && [ "$LIT_QUANT" = none ] || { echo "--study zo_lr: teacher init, floating point (no --init / --quant)" >&2; exit 2; }
+    CONFIGS=()
+    for z in $SIZES; do for v in $ZO_LRS; do CONFIGS+=("$(LR=$v Z=mezo lit "$O" 0.0 "${z%x*}" "${z#*x}" 1 none)" "$(LR=$v Z=mezonh lit "$O" 0.0 "${z%x*}" "${z#*x}" 1 none)"); done; done ;;
+  zo)  # backpropagation vs MeZO vs closed-form head, at --sizes
+    [ "$LIT_INIT" = teacher ] && [ "$LIT_QUANT" = none ] || { echo "--study zo: teacher init, floating point (no --init / --quant)" >&2; exit 2; }
+    [ -n "$ZO_LR" ] || { echo "--study zo needs --zo-lr <MeZO learning rate> (choose it with --study zo_lr; --zo-lr-nh for norms + head)" >&2; exit 2; }
+    CONFIGS=()
+    for z in $SIZES; do L="${z%x*}"; D="${z#*x}"
+      [ "$D" -lt 768 ] || { echo "--study zo: the ridge head needs a width below 768 (got $z)" >&2; exit 2; }
+      CONFIGS+=("$(lit "$O" 0.0 "$L" "$D" 1 none)" "$(LR=$ZO_LR Z=mezo lit "$O" 0.0 "$L" "$D" 1 none)"
+                "$(LR=${ZO_LR_NH:-$ZO_LR} Z=mezonh lit "$O" 0.0 "$L" "$D" 1 none)" "$(Z=ridge lit "$O" 0.0 "$L" "$D" 1 none)")
+    done ;;
+  checks|memory) CONFIGS=() ;;
+  *) echo "--study references | checks | memory | zo_lr | zo | identity | lr | target | input | objective | md_scale | mixup | multiplex | depth | width | init | grid | quant" >&2; exit 2 ;;
 esac
 IFS=, read -r -a GLOBS <<< "$ONLY"  # patterns, not expanded against files
 KEPT=(); for c in "${CONFIGS[@]}"; do for g in "${GLOBS[@]}"; do if [[ "${c%%|*}" == $g ]]; then KEPT+=("$c"); break; fi; done; done
@@ -207,6 +270,7 @@ print(",".join(t for t in sys.argv[2].split(",") if t not in have))
 PY
 }
 tdir() { echo "$OUT/trajectories/_teacher_${1#gemma4_}"; }
+nofirst() { echo ",$1," | sed 's/,first,/,/g; s/^,//; s/,$//'; }   # an --lmms-steps list without "first"
 PACK_DIR="${SLURM_LOG_DIR:-$OUT/slurm}/packs"
 
 if [ "$STUDY" = checks ]; then  # constant answers and lmms-eval's own Gemma 4: what check_study.py compares with
@@ -239,6 +303,14 @@ if [ "$STUDY" = checks ]; then  # constant answers and lmms-eval's own Gemma 4: 
   echo "when these have finished: python scripts/check_study.py" >&2
   exit 0
 fi
+if [ "$STUDY" = memory ]; then  # one job on one GPU; the architecture only (no checkpoint but the config)
+  M="$OUT/tables/vision_memory"
+  echo "study 'memory': {${DEPTHS// /,}} x {${WIDTHS// /,}} (${DRY:+dry run, }outputs in $M.{json,csv,md})" >&2
+  if [ -f "$M.json" ]; then echo "  done     vision-encoder memory ($M.md; delete $M.json to measure again)" >&2
+  else sub ovlm-memory 02:00:00 "" scripts/vision_memory.py --depths "${DEPTHS// /,}" --widths "${WIDTHS// /,}" \
+    --model_id "$(vlm_of "$TEACHER_CFG")" --out "$M" >/dev/null; fi
+  exit 0
+fi
 
 # VLMs everything is evaluated in: the run teachers' own, plus --eval-vlms
 declare -A VLMS
@@ -252,7 +324,7 @@ declare -A TRAIN_JOB PACKED EVQ
 for jname in "${!QUEUED[@]}"; do
   [ -f "$PACK_DIR/$jname.txt" ] || continue
   case "$jname" in
-    ovlm-pack-*) while read -r r _; do [ -n "$r" ] && PACKED[$r]="${QUEUED[$jname]}"; done < "$PACK_DIR/$jname.txt" ;;
+    ovlm-pack-*|ovlm-ptq-*) while read -r r _; do [ -n "$r" ] && PACKED[$r]="${QUEUED[$jname]}"; done < "$PACK_DIR/$jname.txt" ;;
     ovlm-eval-*) while read -r r v _; do [ -n "$r" ] && EVQ["$r|$v"]="${QUEUED[$jname]}"; done < "$PACK_DIR/$jname.txt" ;;
   esac
 done
@@ -260,7 +332,7 @@ cost_of() {  # relative cost of a run from its name (ms per step on one GH200: t
   if [[ "$1" =~ _L([0-9]+)_D([0-9]+)_ ]]; then echo $(( 2600 + BASH_REMATCH[1] * BASH_REMATCH[2] * 970 / 768 )); else echo 99999; fi
 }
 # training: every run on one GPU, up to $PER_NODE runs per node job (run_pack.sbatch), longest runs packed together
-TODO=() RECIPES=() N_TRAINED=0 N_TQUEUED=0 N_RESUME=0
+TODO=() RECIPES=() PTQ=() N_TRAINED=0 N_TQUEUED=0 N_RESUME=0
 for c in "${CONFIGS[@]}"; do
   NAME="${c%%|*}"; read -r -a OVR <<< "${c#*|}"
   for s in ${SEEDS//,/ }; do
@@ -271,19 +343,29 @@ for c in "${CONFIGS[@]}"; do
       echo "  queued   $RUN (pack jobs ${PACKED[$RUN]})" >&2; TRAIN_JOB[$RUN]="${PACKED[$RUN]}"; N_TQUEUED=$((N_TQUEUED + 1))
     elif [ -n "${QUEUED[$RUN]:-}" ]; then
       echo "  queued   $RUN (jobs ${QUEUED[$RUN]})" >&2; TRAIN_JOB[$RUN]="${QUEUED[$RUN]}"; N_TQUEUED=$((N_TQUEUED + 1))
+    elif [[ "${OVR[0]}" == ptq:* ]]; then  # no training: quantized after its source run (scripts/ptq_export.py)
+      echo "  ptq      $RUN (W8A8 PTQ of ${OVR[0]#ptq:}_s$s)" >&2; PTQ+=("$RUN|${OVR[0]#ptq:}_s$s")
     else
       CK="$(ls -t "$OUT/checkpoints/$RUN"/*.ckpt 2>/dev/null | head -1 || true)"
       if [ -n "$CK" ]; then echo "  train    $RUN (resumes from $(basename "$CK"))" >&2; N_RESUME=$((N_RESUME + 1)); else echo "  train    $RUN (new)" >&2; fi
       TODO+=("$(cost_of "$NAME")|$RUN|run_distill.py ${OVR[*]} seed=$s ${EXTRA[*]:-}")
-      REF="${NAME%-random}_s0"; RF="$OUT/hydra/distill/$REF/.hydra/overrides.yaml"
+      # the reference recipe: the seed-0, teacher-initialised, floating-point run with the floating-point teacher
+      REF="${NAME%-w8a8qat}"; REF="${REF%-random}"; REF="${REF/_it_w8a8_/_it_}"
+      IGN=""; [ "${NAME%-w8a8qat}" = "$NAME" ] && [ "${NAME/_it_w8a8_/_it_}" = "$NAME" ] || IGN="student.quant,teacher"  # the quantization conditions
+      case "$NAME" in *-mezo|*-mezonh|*-ridge)  # without backpropagation: the method, its learning rate and its schedule settings
+        REF="$(echo "${REF%-*}" | sed -E "s/_lr[0-9.]+_L/_lr${LIT_LR}_L/")"
+        IGN="task.optimizer.method,task.optimizer.name,task.optimizer.zo_params,task.optimizer.lr,trainer.gradient_clip_val,trainer.check_val_every_n_epoch,trainer.val_check_interval,callbacks.trajectory.fractions" ;;
+      esac
+      REF="${REF}_s0"; RF="$OUT/hydra/distill/$REF/.hydra/overrides.yaml"
       if [ "$REF" != "$RUN" ]; then
-        if [ -f "$RF" ]; then RECIPES+=("$RUN|$REF|$RF|${OVR[*]} seed=$s ${EXTRA[*]:-}")
+        if [ -f "$RF" ]; then RECIPES+=("$RUN|$REF|$RF|$IGN|${OVR[*]} seed=$s ${EXTRA[*]:-}")
         else echo "  note     $RUN: $REF has no saved overrides ($RF) to compare the recipe with" >&2; fi
       fi
     fi
   done
 done
-# the recipe of every new run is its seed-0 teacher-initialised run's, but for seed / init / name
+# the recipe of every new run is its seed-0 teacher-initialised floating-point run's, but for seed / init / name (and the
+# student's precision and the teacher of the quantization conditions)
 RECIPE_PY=$(cat <<'PY'
 import sys
 IGNORED = {"seed", "student.init", "experiment_name", "resume_ckpt", "validate_at_start"}
@@ -294,11 +376,13 @@ def overrides(path):
     except ImportError:  # Hydra writes a plain YAML list of strings
         return [ln[2:].strip() for ln in open(path) if ln.startswith("- ")]
 def recipe(items):
-    return {k: v for k, _, v in (o.partition("=") for o in items) if k.lstrip("+~") not in IGNORED}
+    return {k.lstrip("+~"): v for k, _, v in (o.partition("=") for o in items) if k.lstrip("+~") not in IGNORED}
 bad = 0
 for line in sys.stdin:
-    run, ref, path, new = line.rstrip("\n").split("|", 3)
+    run, ref, path, ign, new = line.rstrip("\n").split("|", 4)
     a, b = recipe(overrides(path)), recipe(new.split())
+    for k in filter(None, ign.split(",")):
+        a.pop(k, None), b.pop(k, None)
     if a != b:
         bad += 1
         diff = "; ".join(f"{k}: {a.get(k, '<unset>')} -> {b.get(k, '<unset>')}" for k in sorted(set(a) | set(b)) if a.get(k) != b.get(k))
@@ -320,6 +404,23 @@ for v in "${!VLMS[@]}"; do  # teacher references (and the blind floor of the sui
     sub "ovlm-eval-teacher-${v#gemma4_}" "$EVAL_TIME" "" scripts/trajectory_eval.py "${TA[@]}" --gpus 4 >/dev/null
   fi
 done
+if [ "$STUDY" = quant ]; then
+  # the W8A8 teacher against transformers' own loading of Google's checkpoint, on corpus val images (check_study.py reports it)
+  QK="${TEACHER_CFG#gemma4_}"; QC="$OUT/checks/quant_teacher_$QK.json"
+  if [ -f "$QC" ] && grep -q '"image_source"' "$QC"; then echo "  done     W8A8 teacher check ($QC)" >&2
+  else sub "ovlm-check-quant-$QK" 01:00:00 "" scripts/check_quant_teacher.py --model_id "$(vlm_of "$TEACHER_CFG")" --out "$QC" >/dev/null; fi
+  # Google's whole on-device model (W8A8 vision tower, its own embed_vision, quantized language model and processor) through
+  # lmms-eval's Gemma 4 code path (onboard_gemma4 vision_quant=google_mobile: transformers' load of the pinned -qat-mobile
+  # checkpoint, one mis-shaped tensor restored): what the W8A8 tower scores in the VLM Google built it for (raw_scores.py)
+  TASKS="$("$PY" -c "import sys; sys.path.insert(0, sys.argv[1]); from onboard_vlm.eval.suites import task_list; print(','.join(task_list(sys.argv[2])))" "$CODE" "${LMMS_TASKS:-six}")"
+  MC="$OUT/lmms_eval/control_full/gemma4_mobile_$QK"; left="$(missing_tasks "$MC" "$TASKS")"
+  if [ -z "$left" ]; then echo "  done     Google's on-device model on every question ($MC)" >&2
+  else
+    ONBOARD_VLM_ENV=onboardvlm-lmms sub "ovlm-control-mobile-$QK" 12:00:00 "" run_lmms_eval.py --model onboard_gemma4 \
+      --model_args "pretrained=$(vlm_of "$TEACHER_CFG"),vision_quant=google_mobile,max_soft_tokens=280" --tasks "$left" --batch_size 1 \
+      --log_samples --output_path "$MC" >/dev/null
+  fi
+fi
 STAMP="$(date +%y%m%d-%H%M%S)-$$"
 if [ ${#TODO[@]} -gt 0 ]; then
   mapfile -t TODO < <(printf '%s\n' "${TODO[@]}" | sort -t'|' -k1,1nr)
@@ -340,6 +441,17 @@ if [ ${#TODO[@]} -gt 0 ]; then
   done
 fi
 
+if [ ${#PTQ[@]} -gt 0 ]; then  # one job quantizes every PTQ run once its source has trained (afterany: untrained sources fail it)
+  deps=() srcs=() members=()
+  for p in "${PTQ[@]}"; do r="${p%%|*}"; src="${p#*|}"; members+=("$r"); srcs+=("$src"); [ -z "${TRAIN_JOB[$src]:-}" ] || deps+=("${TRAIN_JOB[$src]}"); done
+  dep="$(printf '%s\n' "${deps[@]}" | tr ':' '\n' | sort -u | paste -sd:)"
+  PN="ovlm-ptq-${STUDY}-${STAMP}"
+  if [ -z "$DRY" ]; then mkdir -p "$PACK_DIR"; printf '%s\n' "${members[@]}" > "$PACK_DIR/$PN.txt"; fi
+  id="$(sub "$PN" 02:00:00 "$dep" scripts/ptq_export.py --runs "${srcs[@]}" --steps last)"
+  echo "           quantizes: ${members[*]}" >&2
+  for r in "${members[@]}"; do TRAIN_JOB[$r]="$id"; done
+fi
+
 # evaluation of every run's trajectory, after its training; grouped by (training job, VLM, arguments), $PER_NODE runs per job
 declare -A GROUP GROUP_ARGS
 patterns=() GKEYS=() N_EDONE=0 N_EQUEUED=0 N_ESUBMIT=0
@@ -351,8 +463,16 @@ for c in "${CONFIGS[@]}"; do
     RUN="${NAME}_s${s}"; TR="$OUT/trajectories/$RUN"
     train="${TRAIN_JOB[$RUN]:-}"
     ST="$LMMS_STEPS"  # --first-seeds: the first export only on these seeds
-    if [ -n "$FIRST_SEEDS" ] && [[ ",$FIRST_SEEDS," != *",$s,"* ]]; then ST="$(echo ",$ST," | sed 's/,first,/,/g; s/^,//; s/,$//')"; fi
+    if [ -n "$FIRST_SEEDS" ] && [[ ",$FIRST_SEEDS," != *",$s,"* ]]; then ST="$(nofirst "$ST")"; fi
+    # quant study: step 0 depends on the student's precision only (the same init for either teacher; check_study.py
+    # checks the files are identical), so only the W8A8 student of the floating-point teacher evaluates it; the
+    # floating-point student's step 0 is the grid's, and PTQ runs have no step 0
+    if [ "$STUDY" = quant ] && { [[ "$NAME" != *-w8a8qat ]] || [[ "$NAME" == *_it_w8a8_* ]]; }; then ST="$(nofirst "$ST")"; fi
+    # zo / zo_lr: every run of a size starts from the same (teacher-initialised, floating-point) student: the grid's step 0
+    case "$STUDY" in zo|zo_lr) ST="$(nofirst "$ST")" ;; esac
+    [ "$STUDY" != zo_lr ] || continue  # selection runs: chosen on the validation split (val_summary.py), never on benchmarks
     for v in "${!VLMS[@]}"; do  # in its own VLM: E1 / E2 / E3 / suite; in another: E3 / suite (eval_vlm_<key>/)
+      if [ "$v" != "$RT" ] && [ "$(vlm_of "$v")" = "$(vlm_of "$RT")" ]; then continue; fi  # the same VLM (another teacher precision)
       if [ "$v" = "$RT" ]; then EV="$EVALS"; VA=(); OLD="eval-$RUN"
       else EV="$(echo ",$EVALS," | sed 's/,e1,/,/; s/,e2,/,/; s/^,//; s/,$//')"; OLD="eval-${RUN}-in-${v#gemma4_}"
         VA=(--vlm_id "$(vlm_of "$v")" --eval_tag "vlm_$(key_of "$v")"); fi
@@ -389,6 +509,20 @@ done
 VERB="submitted"; [ -z "$DRY" ] || VERB="to submit"
 echo "training: $N_TRAINED trained, $N_TQUEUED queued, ${#TODO[@]} $VERB ($N_RESUME of them resume); evaluation (run x VLM): $N_EDONE done, $N_EQUEUED queued, $N_ESUBMIT $VERB" >&2
 [ ${#CONFIGS[@]} -gt 0 ] || exit 0
+if [ "$STUDY" = zo_lr ]; then
+  echo "once trained: python scripts/val_summary.py --runs '*-mezo' '*-mezonh'    (final validation metrics per run; choose the best per variant)" >&2
+  exit 0
+fi
+if [ "$STUDY" = zo ]; then
+  echo "once the evaluations have finished (login node): python scripts/check_study.py --study zo --sizes ${SIZES// /,} --seeds $SEEDS --zo-lr $ZO_LR${ZO_LR_NH:+ --zo-lr-nh $ZO_LR_NH}" >&2
+  echo "                                                 python scripts/raw_scores.py" >&2
+  exit 0
+fi
+if [ "$STUDY" = quant ]; then  # raw scores of the cartesian product, and its checks
+  echo "once the evaluations have finished (login node): python scripts/check_study.py --study quant --sizes ${SIZES// /,} --seeds $SEEDS" >&2
+  echo "                                                 python scripts/raw_scores.py" >&2
+  exit 0
+fi
 if [ ${#PLOTS[@]} -eq 0 ]; then
   case "$STUDY" in depth) LAB='{L} layers'; ORD="L" ;; width) LAB='width {D}'; ORD="D" ;;
     init) LAB='{init} ({ls})'; ORD="" ;; grid) LAB='L{L} D{D}'; ORD="" ;; *) LAB='{L} x {D}'; ORD="" ;; esac

@@ -38,8 +38,21 @@ class ProfileRow:
     latency_p90_ms: float | None = None
 
 
+def _storage_ptr(t: torch.Tensor) -> int:
+    try:
+        return t.untyped_storage().data_ptr()
+    except (RuntimeError, NotImplementedError):
+        return 0
+
+
 class _LiveTensorMemory(TorchDispatchMode):
-    """Tracks peak bytes of storages allocated by ops while active (approximate, device-agnostic)."""
+    """Peak bytes of the tensor storages that ops create while active, counted from the tensors themselves
+    (device- and allocator-independent: no allocator rounding, no kernel workspaces, which are not tensors).
+
+    A storage counts from the op that creates it until its last tensor is collected. An op's output that shares the
+    storage of one of its inputs that is not counted (a view or an in-place result on a weight, e.g. ``weight.t()``,
+    or on the input) is memory that existed before: not counted.
+    """
 
     def __init__(self) -> None:
         super().__init__()
@@ -56,6 +69,7 @@ class _LiveTensorMemory(TorchDispatchMode):
 
     def __torch_dispatch__(self, func, types, args=(), kwargs=None):
         out = func(*args, **(kwargs or {}))
+        inputs = None
         for t in tree_leaves(out):
             if isinstance(t, torch.Tensor) and not isinstance(t, nn.Parameter):
                 try:
@@ -66,6 +80,10 @@ class _LiveTensorMemory(TorchDispatchMode):
                 if key == 0:
                     continue
                 if key not in self.refs:
+                    if inputs is None:
+                        inputs = {_storage_ptr(x) for x in tree_leaves((args, kwargs)) if isinstance(x, torch.Tensor)}
+                    if key in inputs:  # aliases a tensor that existed before: no new memory
+                        continue
                     self.refs[key] = 0
                     self.sizes[key] = st.nbytes()
                     self.current += st.nbytes()

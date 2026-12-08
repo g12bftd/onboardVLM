@@ -10,6 +10,7 @@ from __future__ import annotations
 from typing import Any, Mapping
 
 import torch
+from torch import nn
 
 from onboard_vlm.distill.adapter import DistillationAdapter
 from onboard_vlm.distill.fidelity import fidelity_metrics
@@ -57,6 +58,112 @@ class FeatureDistillationTask(BaseDistillationTask):
             log.info("     criterion: %s", self.criterion.describe())
         self.cos_metric = TokenFeatureLoss(metric="cosine")
         self.uses_cache = bool(self.cfg.get("cache_root"))
+        self.ridge_report: dict | None = None
+        if self.method != "backprop" and any(True for _ in self.adapter.parameters()):
+            raise ValueError(f"method {self.method}: the student's own output is distilled; training-only heads (adapter) are not supported")
+        if self.method == "ridge_head":
+            from onboard_vlm.distill.zeroth_order import RidgeStats
+
+            head = self.ridge_head()
+            self.ridge_stats = RidgeStats(head.in_features, head.out_features)  # checkpointed with the task
+            log.info("     ridge head: %d x %d output head fitted in closed form after one pass (alphas %s)", head.out_features,
+                     head.in_features, ", ".join(f"{a:g}" for a in self.ridge_alphas))
+
+    # -- training without backpropagation (onboard_vlm/distill/zeroth_order.py) ----------------------
+    def ridge_head(self) -> nn.Linear:
+        head = getattr(self.student, "head", None)
+        if not isinstance(head, nn.Linear) or head.bias is not None:
+            raise ValueError(f"method ridge_head needs a student with a bias-free linear output head (gemma4_shrink narrower than the "
+                             f"teacher), not {type(head).__name__}")
+        return head
+
+    def trainable_parameters(self) -> list[nn.Parameter]:
+        if self.method == "ridge_head":
+            return list(self.ridge_head().parameters())
+        if self.method == "mezo" and self.zo_params == "norms_head":  # RMSNorm scales (incl. q / k norms) + the output head
+            sel = [p for n, p in self.student.named_parameters() if p.requires_grad and ("norm" in n.lower() or n.startswith("head."))]
+            if not sel:
+                raise ValueError("zo_params norms_head: the student has no norm or head parameters")
+            return sel
+        return super().trainable_parameters()
+
+    def training_step(self, batch: DistillBatch, batch_idx: int) -> torch.Tensor:
+        if self.method == "mezo":
+            return self._mezo_step(batch)
+        if self.method == "ridge_head":
+            return self._ridge_step(batch)
+        return self._step(batch, "train")
+
+    def _losses_no_grad(self, batch: DistillBatch, t_out: TeacherVisionOutput):
+        s_out = self.student_outputs(batch)
+        if s_out.image_token_lengths != t_out.image_token_lengths:
+            raise RuntimeError(f"token-count mismatch student {s_out.image_token_lengths} vs teacher {t_out.image_token_lengths}")
+        loss, logs = self.compute_losses(self.adapter(s_out), t_out)
+        return loss.float(), logs, s_out
+
+    def _mezo_step(self, batch: DistillBatch) -> torch.Tensor:
+        """MeZO (Malladi et al. 2023): L(theta + eps z), L(theta - eps z) on one batch, the teacher once; step along z."""
+        opt, sched, step = self.optimizers(), self.lr_schedulers(), self.global_step
+        with torch.no_grad():
+            t_out = self.teacher_outputs(batch)
+            self.spsa.perturb(step, +1.0)
+            lp, logs_p, s_out = self._losses_no_grad(batch, t_out)
+            self.spsa.perturb(step, -2.0)
+            lm, logs_m, _ = self._losses_no_grad(batch, t_out)
+            self.spsa.perturb(step, +1.0)
+            both = torch.stack([lp, lm])
+            if self.trainer.world_size > 1:  # one estimate for every rank: the same direction, the mean loss difference
+                both = self.all_gather(both).mean(0)
+            g = (both[0] - both[1]) / (2.0 * self.spsa.eps)
+            opt.zero_grad(set_to_none=True)
+            self.spsa.set_grad(step, float(g))
+            logs = {k: (logs_p[k].detach().float() + logs_m[k].detach().float()) / 2 for k in logs_p}
+            logs.update(total=both.mean(), zo_projected_grad=g, fid_vis_cos=1.0 - self.cos_metric(s_out, t_out))
+        opt.step()
+        sched.step()
+        self.log_losses(logs, "train", len(batch))
+        return logs["total"]
+
+    def _ridge_step(self, batch: DistillBatch) -> torch.Tensor:
+        """Accumulate the head's least-squares statistics (even / odd steps apart); fit the head on the last step."""
+        opt, step = self.optimizers(), self.global_step
+        head, captured = self.ridge_head(), {}
+        hook = head.register_forward_hook(lambda _m, inp, _o: captured.__setitem__("x", inp[0]))
+        try:
+            with torch.no_grad():
+                t_out = self.teacher_outputs(batch)
+                loss, logs, s_out = self._losses_no_grad(batch, t_out)
+                y = self.teacher.embed_vision.embedding_pre_projection_norm(t_out.tokens.float())  # the LM's view of the target
+                self.ridge_stats.add(captured["x"].reshape(-1, head.in_features), y.reshape(-1, head.out_features), part=step % 2)
+                logs.update(total=loss.detach(), fid_vis_cos=1.0 - self.cos_metric(s_out, t_out))
+        finally:
+            hook.remove()
+        # the last step of training: the step budget, or the data of the last epoch exhausted first (epochs drawn from the
+        # mixture can be shorter than the first one, which Lightning's step estimate is based on)
+        last = step + 1 >= int(self.trainer.estimated_stepping_batches) or (
+            self.current_epoch == self.trainer.max_epochs - 1 and self.trainer.is_last_batch)
+        if last and self.ridge_report is None:
+            self._ridge_fit()
+        opt.step()  # counts the step (no gradients: nothing changes)
+        self.log_losses(logs, "train", len(batch))
+        return logs["total"]
+
+    @torch.no_grad()
+    def _ridge_fit(self) -> None:
+        from onboard_vlm.distill.zeroth_order import fit_ridge
+
+        st = self.ridge_stats
+        if self.trainer.world_size > 1:
+            for t in (st.xx, st.xy, st.yy, st.n):
+                t.copy_(self.trainer.strategy.reduce(t, reduce_op="sum"))
+        head = self.ridge_head()
+        wt, rep = fit_ridge(st, self.teacher.embed_vision.embedding_projection.weight, init_wt=head.weight.T, alphas=self.ridge_alphas)
+        head.weight.copy_(wt.T.to(head.weight.dtype))
+        rep["step"] = int(self.global_step)
+        self.ridge_report = rep
+        log.info("     ridge head fitted on %s tokens: alpha %g (CV LM-MSE %s), LM-MSE %.5f -> %.5f%s", f"{rep['tokens']:,}", rep["alpha"],
+                 ", ".join(f"{a:g}: {v:.5f}" for a, v in zip(rep["alphas"], rep["cv_lm_mse"])), rep.get("init_lm_mse", float("nan")),
+                 rep["fit_lm_mse"], " (WARNING: alpha at the edge of the grid)" if rep["alpha_at_grid_edge"] else "")
 
     def build_criterion(self) -> CompositeLoss:
         return CompositeLoss(self.cfg["criterion"])
@@ -109,4 +216,10 @@ class FeatureDistillationTask(BaseDistillationTask):
         from onboard_vlm.students.io import save_student
 
         save_student(directory, self.student, self.cfg["student"])
+        if self.ridge_report is not None:  # the closed-form fit behind this head
+            import json
+            import os
+
+            with open(os.path.join(directory, "ridge_head.json"), "w") as f:
+                json.dump(self.ridge_report, f, indent=1)
         log.info("     exported student (%s) to %s", describe_module(self.student), directory)

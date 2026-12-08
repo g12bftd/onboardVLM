@@ -1,0 +1,12 @@
+# Gemma 4 E4B instruction-tuned with Google's own W8A8 vision tower: every vision-tower tensor from Google's on-device
+# release google/gemma-4-E4B-it-qat-mobile-transformers (pinned in onboard_vlm/quant.py): int8 weights per output channel,
+# static int8 activations. embed_vision is the bf16 checkpoint's, so the targets are in the input space of the bf16 E4B
+# language model the students are evaluated in. The quantized teacher of the quantization study (docs/quantization.md).
+name: gemma4
+key: e4b_it_w8a8          # short id used in output paths and run names
+model_id: google/gemma-4-E4B-it
+revision: 4ecc2ba63bcac23ba4a767fc87025b1450f84c9c   # the bf16 checkpoint (embed_vision, config, language model)
+quant: google_w8a8
+load: vision             # set by the task: vision (feature / embedding) | vlm (logit)
+dtype: bfloat16          # checkpoint dtype of the floating-point parts
+attn_implementation: sdpa

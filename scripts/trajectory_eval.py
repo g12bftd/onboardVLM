@@ -21,7 +21,9 @@ earlier one-job-per-category layout), so the script can be re-run. Jobs run in p
 ``--steps`` picks exports: ``first``, ``last`` (the latest so far, for a run still training), step numbers, or all.
 ``--require_trained``: a run whose training has not finished (no ``<output root>/students/<run_id>`` export) is not
 evaluated and counts as a failure, so ``last`` is always the final export (the study launcher's evaluation jobs).
-``--teacher`` evaluates the original encoder once (E2, E3) into ``<run_dir>`` as the reference line of the plots.
+``--teacher`` evaluates the original encoder once (E2, E3) into ``<run_dir>`` as the reference line of the plots; with a
+quantized teacher (``--teacher_config gemma4_e2b_w8a8``: Google's W8A8 vision tower) the VLM runs with that tower, and
+the blind control is not repeated (it never sees the tower: the floating-point teacher's reference has it).
 
     python scripts/trajectory_eval.py --run_dir $ONBOARD_VLM_OUT/trajectories/<run_id> --gpus 4
     python scripts/trajectory_eval.py --run_dir $ONBOARD_VLM_OUT/trajectories/lit_* --steps last --evals e1,e3 --gpus 4
@@ -68,6 +70,8 @@ def jobs_for(target: str, student_dir: str | None, a) -> list[tuple[str, list[st
                             f"output_dir={d}", f"hydra.run.dir={d}/hydra", f"bootstrap.n_boot={a.bootstrap}", *common],
                      os.path.join(d, "results.json")))
     model_args = f"pretrained={a.vlm_id},max_soft_tokens={a.lmms_budget}" + (f",student_dir={student_dir}" if student_dir else "")
+    if student_dir is None and a.teacher_quant:  # the quantized teacher's reference: the VLM with that vision tower
+        model_args += f",vision_quant={a.teacher_quant}"
     if "e3" in a.evals:  # lmms-eval on the first --e3_items questions: the same subset for every model and export
         limit = ["--limit", str(a.e3_items)] if a.e3_items > 0 else []
         for t in a.e3.split(","):
@@ -86,7 +90,7 @@ def jobs_for(target: str, student_dir: str | None, a) -> list[tuple[str, list[st
         from onboard_vlm.eval.suites import CATEGORIES, EXTRA, JUDGED
 
         tasks = [t for ts in {**CATEGORIES, **EXTRA}.values() for t in ts if (a.judged or t not in JUDGED) and t in a.lmms_tasks]
-        for blind in ([False, True] if student_dir is None else [False]):
+        for blind in ([False, True] if student_dir is None and not a.teacher_quant else [False]):
             sub = "lmms_blind" if blind else "lmms"
             for t in tasks:  # one job per benchmark
                 jobs.append((f"{sub}/{t}",
@@ -95,6 +99,20 @@ def jobs_for(target: str, student_dir: str | None, a) -> list[tuple[str, list[st
                               "--batch_size", "1", "--log_samples", "--output_path", os.path.join(out, sub, t)],
                              ("task", os.path.join(out, sub), t)))
     return jobs
+
+
+def teacher_yaml(name: str) -> dict:
+    """``config/teacher/<name>.yaml`` (empty when there is none)."""
+    import yaml
+
+    path = os.path.join(ROOT, "config", "teacher", f"{name}.yaml")
+    return (yaml.safe_load(open(path)) or {}) if os.path.isfile(path) else {}
+
+
+def teacher_quant(name: str) -> str | None:
+    """The quantization of a teacher config's vision tower (``google_w8a8``), or ``None``."""
+    q = teacher_yaml(name).get("quant")
+    return None if q in (None, "none") else str(q)
 
 
 def lmms_python(explicit: str | None) -> str:
@@ -194,6 +212,9 @@ def main() -> None:
                      "set ONBOARD_VLM_LMMS_PYTHON, or drop e3 / lmms from --evals")
         a.lmms_python = a.lmms_python or "<lmms-eval python>"
     a.vlm_id = a.vlm_id or {"gemma4_e2b": "google/gemma-4-E2B-it", "gemma4_e4b": "google/gemma-4-E4B-it"}.get(a.teacher_config, "google/gemma-4-E2B-it")
+    a.teacher_quant = teacher_quant(a.teacher_config)
+    if a.teacher_quant:  # the deployment VLM is the bf16 checkpoint of the quantized teacher's model
+        a.vlm_id = teacher_yaml(a.teacher_config).get("model_id", a.vlm_id)
 
     sys.path.insert(0, ROOT)
     from onboard_vlm.eval.suites import CATEGORIES, EXTRA, task_list

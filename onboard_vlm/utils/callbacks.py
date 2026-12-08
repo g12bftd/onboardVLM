@@ -276,6 +276,15 @@ class TrajectoryCallback(pl.Callback):
         if not trainer.sanity_checking:
             self._log(trainer)
 
+    def on_train_end(self, trainer: pl.Trainer, pl_module: pl.LightningModule) -> None:
+        """The end of training is always exported: Lightning's step estimate (the last fraction's target) assumes every
+        epoch as long as the first, and an epoch drawn from the mixture can be shorter, ending training before it."""
+        step = trainer.global_step
+        if step > 0 and step < max(self.targets, default=0) and not os.path.isdir(os.path.join(self.dirpath, f"step_{step:08d}")):
+            self.targets[step] = step / max(1, trainer.estimated_stepping_batches)
+            log.info("     trajectory: training ended at step %d, before the estimated %d: exporting the end", step, max(self.targets))
+            self._export(trainer, pl_module)
+
 
 class DiagnosticsCallback(pl.Callback):
     """Optimisation diagnostics on the loggers (``diag/*``), every ``every_n_steps`` optimizer steps:

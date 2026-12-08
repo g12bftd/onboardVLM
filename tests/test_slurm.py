@@ -200,3 +200,44 @@ def test_pack_job_resumes_and_skips_runs(tmp_path):
     assert logs == {"stale-42.out": f"GPU 0 ['seed=0', \"resume_ckpt='{ck}/stale-epoch=03-step=1500.ckpt'\", 'validate_at_start=false']",
                     "new-42.out": "GPU 1 ['seed=0']"}
     assert (out / "locks" / "stale").read_text().strip() == "42" and (out / "locks" / "held").read_text().strip() == "555"
+
+
+def test_quant_study_is_the_cartesian_product_plus_ptq(tmp_path):
+    r = _launch(tmp_path, "--study", "quant", "--sizes", "8x384", "--list")
+    assert r.returncode == 0, r.stderr
+    got = dict(ln.split("|", 1) for ln in r.stdout.splitlines())
+    Q = P.replace("_e2b_it_", "_e2b_it_w8a8_")
+    assert list(got) == [f"{P}L8_D384_x1-none", f"{P}L8_D384_x1-none-w8a8qat", f"{Q}L8_D384_x1-none", f"{Q}L8_D384_x1-none-w8a8qat",
+                         f"{P}L8_D384_x1-none-w8a8ptq", f"{Q}L8_D384_x1-none-w8a8ptq"]
+    assert got[f"{P}L8_D384_x1-none"] == " ".join(SEED0[:-2])  # the grid's own run
+    assert got[f"{P}L8_D384_x1-none-w8a8qat"].endswith(f"student.quant=w8a8 experiment_name={P}L8_D384_x1-none-w8a8qat")
+    assert "teacher=gemma4_e2b_w8a8 " in got[f"{Q}L8_D384_x1-none"] and "experiment_name" not in got[f"{Q}L8_D384_x1-none"]
+    assert got[f"{Q}L8_D384_x1-none-w8a8ptq"] == f"ptq:{Q}L8_D384_x1-none teacher=gemma4_e2b_w8a8"
+    assert _launch(tmp_path, "--study", "grid", "--init", "random", "--quant", "w8a8", "--list").returncode == 2
+    assert _launch(tmp_path, "--study", "quant", "--quant", "w8a8", "--list").returncode == 2
+
+
+def test_quant_study_jobs(tmp_path):
+    """PTQ waits for its sources' training; QAT runs are held to the floating-point seed-0 recipe; step 0 is evaluated
+    once (the W8A8 student of the floating-point teacher); the W8A8 teacher gets its own reference."""
+    _seed0_run(tmp_path)
+    bin_, log = _fake_slurm(tmp_path)
+    args = ["--account", "x", "--study", "quant", "--sizes", "8x384", "--seeds", "0,1", "--evals", "lmms", "--lmms-steps", "first,last",
+            "--lmms-tasks", "six", "--first-seeds", "0"]
+    r = _launch(tmp_path, *args, bin_=bin_)
+    assert r.returncode == 3 and "RECIPE   " + P + "L8_D384_x1-none-w8a8qat_s0 differs from " + P + "L8_D384_x1-none_s0: allow_missing_sources" in r.stderr
+    r = _launch(tmp_path, *args, "--", "allow_missing_sources=true", bin_=bin_)
+    assert r.returncode == 0 and "RECIPE" not in r.stderr, r.stderr
+    jobs, attempts = {}, {}  # job name -> its first attempt; name -> every attempt's id
+    for j in (ln.split(" ", 3) for ln in log.read_text().splitlines()):
+        jobs.setdefault(j[1], j)
+        attempts.setdefault(j[1], []).append(int(j[0]))
+    ptq = [j for n, j in jobs.items() if n.startswith("ovlm-ptq-quant")]
+    packs = {i for n, ids in attempts.items() if n.startswith("ovlm-pack-quant") for i in ids}
+    assert len(ptq) == 1 and ptq[0][2].startswith("afterany:") and set(map(int, ptq[0][2][9:].split(":"))) == packs
+    assert f"--runs {P}L8_D384_x1-none_s0 {P}L8_D384_x1-none_s1" in ptq[0][3] and "--steps last" in ptq[0][3]
+    assert "teacher=gemma4_e2b_w8a8" not in jobs["ovlm-eval-teacher-e2b_w8a8"][3] and "--teacher_config gemma4_e2b_w8a8" in jobs["ovlm-eval-teacher-e2b_w8a8"][3]
+    evals = [j[3] for n, j in jobs.items() if n.startswith("ovlm-eval-quant")]
+    first = [e for e in evals if "--lmms_steps first,last" in e]
+    assert len(first) == 1 and f"{P}L8_D384_x1-none-w8a8qat_s0 " in first[0] + " " and "_it_w8a8_" not in first[0]
+    assert not any("eval_vlm" in e or "--vlm_id" in e for e in evals)  # one VLM: no cross-VLM evaluations between teacher precisions

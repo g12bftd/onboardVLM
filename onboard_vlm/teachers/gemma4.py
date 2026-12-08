@@ -14,6 +14,9 @@ rule without its ``sqrt(D)`` scaling.
 The vision tower is shared by all four checkpoints: on 2026-11-23 the 658 vision-tower tensors were
 byte-identical in E2B, E4B, base and ``-it``. The teacher choice only changes ``embed_vision``
 (768->1536 for E2B, 768->2560 for E4B) and, for logit distillation, the language model.
+
+``quant: google_w8a8`` makes the vision tower Google's own W8A8 one (int8 weights and static int8 activations, from
+the ``-qat-mobile`` release of the same model, ``onboard_vlm/quant.py``); ``embed_vision`` stays the bf16 checkpoint's.
 """
 
 from __future__ import annotations
@@ -129,6 +132,8 @@ class Gemma4Teacher(VisionTeacher, nn.Module):
         dtype: weight dtype passed to ``from_pretrained`` (checkpoints are bf16).
         attn_implementation: passed to ``from_pretrained``.
         tiny: build a tiny randomly initialised model with the same classes (tests / dry runs only).
+        quant: ``None`` (the checkpoint's bf16 vision tower) or ``google_w8a8`` (Google's W8A8 vision tower of the
+            same model, :func:`onboard_vlm.quant.load_google_w8a8`); ``quant_path``: a local file in Google's format.
     """
 
     def __init__(
@@ -141,11 +146,16 @@ class Gemma4Teacher(VisionTeacher, nn.Module):
         tiny: dict[str, Any] | None = None,
         config: Any | None = None,
         key: str | None = None,
+        quant: str | None = None,
+        quant_path: str | None = None,
     ):
         """``key`` is the config's short id (used for output paths only)."""
         nn.Module.__init__(self)
         if load not in ("vision", "vlm"):
             raise ValueError(f"load must be 'vision' or 'vlm', got {load!r}")
+        if quant not in (None, "none", "google_w8a8"):
+            raise ValueError(f"quant must be null or google_w8a8, got {quant!r}")
+        self.quant = None if quant in (None, "none") else quant
         torch_dtype = dtype if isinstance(dtype, torch.dtype) else getattr(torch, dtype)
         if tiny is not None or config is not None:
             from transformers import Gemma4Config, Gemma4ForConditionalGeneration
@@ -165,6 +175,13 @@ class Gemma4Teacher(VisionTeacher, nn.Module):
         self.config = vlm.config
         self.vision_tower = vlm.model.vision_tower
         self.embed_vision = vlm.model.embed_vision
+        self.quant_source = None
+        if self.quant == "google_w8a8":
+            from onboard_vlm.quant import load_google_w8a8
+
+            if self.model_id is None and quant_path is None:
+                raise ValueError("quant=google_w8a8 of a tiny teacher needs quant_path (a file in Google's format)")
+            self.quant_source = load_google_w8a8(self.vision_tower, self.model_id or "tiny", path=quant_path)["source"]
         if load == "vlm":
             self.vlm: nn.Module | None = vlm
         else:

@@ -25,6 +25,12 @@ unshared) and one per-layer transformation of its output, identity-initialised (
 ``hidden x hidden`` linear layer, or ``dwconv``, a 3x3 depthwise convolution over the patch grid, MiniViT's choice for
 the MLP). With ``init: teacher``, a group's shared weights are those of the teacher layer its first layer inherits.
 
+Quantization (``quant: w8a8``): the 7 linear layers of every encoder layer in Google's W8A8 format (int8 weights per
+output channel, max |w| / 127 from the current weights; static int8 activations at the student's own clip bounds / 127,
+inherited from the teacher with ``init: teacher``), simulated exactly in training (straight-through estimator: QAT) and
+at evaluation (``onboard_vlm/quant.py``). It is applied after the initialisation, so a W8A8 student starts from the
+same weights as its floating-point counterpart.
+
 ``source_layers[j]`` is the teacher layer that student layer ``j`` corresponds to (inherited with ``init:
 teacher``, proportional depth otherwise). ``layer_map: auto`` uses it for the intermediate-layer losses.
 """
@@ -92,6 +98,7 @@ class Gemma4ShrinkStudent(Gemma4ViTStudent):
         out_dim: output width (768: the Gemma 4 E2B / E4B vision width).
         model_id / revision / tiny: the teacher whose config (and weights) are used.
         load_teacher_weights: ``False`` when re-loading an export (weights come from the checkpoint).
+        quant: ``none`` | ``w8a8`` (QAT / PTQ in Google's W8A8 format, see the module docstring).
     """
 
     def __init__(
@@ -112,6 +119,7 @@ class Gemma4ShrinkStudent(Gemma4ViTStudent):
         grad_checkpointing: bool = False,
         share_every: int = 1,
         share_transform: str = "linear",
+        quant: str = "none",
         **_: object,
     ):
         nn.Module.__init__(self)
@@ -119,6 +127,10 @@ class Gemma4ShrinkStudent(Gemma4ViTStudent):
 
         if init not in ("random", "teacher"):
             raise ValueError(f"init must be random or teacher, got {init!r}")
+        from onboard_vlm.quant import QUANT_MODES
+
+        if quant not in QUANT_MODES:
+            raise ValueError(f"quant must be one of {QUANT_MODES}, got {quant!r}")
         if int(share_every) < 1 or share_transform not in ("linear", "dwconv", "none"):
             raise ValueError(f"share_every >= 1 and share_transform in linear | dwconv | none, got {share_every}, {share_transform!r}")
         tcfg = teacher_vision_config(model_id, revision, tiny)
@@ -169,13 +181,18 @@ class Gemma4ShrinkStudent(Gemma4ViTStudent):
                     self.head.weight[self._sel["chans"], torch.arange(h)] = float(np.sqrt(out_dim / h))
         else:
             self.source_layers = [int(round((j + 1) * T / L)) - 1 for j in range(L)]  # proportional depth
+        self.quant = quant
+        if quant == "w8a8":  # after the initialisation; when re-loading an export the scales come from the checkpoint
+            from onboard_vlm.quant import quantize_linears
+
+            quantize_linears(self.encoder, weight_scale="minmax", require_ranges=load_teacher_weights)
         if grad_checkpointing:
             self.encoder.gradient_checkpointing_enable(gradient_checkpointing_kwargs={"use_reentrant": False})
         share = f", {L // self.share_every + bool(L % self.share_every)} weight sets shared by {self.share_every} layers + {share_transform}" \
             if self.share_every > 1 else ""
-        log.info("     student gemma4_shrink: %d of %d layers x %d of %d wide (heads %d, MLP %d)%s, init=%s%s -> %s", L, T, h, H, heads,
+        log.info("     student gemma4_shrink: %d of %d layers x %d of %d wide (heads %d, MLP %d)%s, init=%s%s%s -> %s", L, T, h, H, heads,
                  inter, share, init, f" (layers {self.source_layers}, width {width_selection})" if init == "teacher" else f" (seed {init_seed})",
-                 describe_module(self))
+                 ", W8A8 linears (int8 weights and activations)" if quant == "w8a8" else "", describe_module(self))
 
     def _leader(self, j: int) -> int:
         """The layer whose attention / MLP weights layer ``j`` uses (itself when nothing is shared)."""

@@ -31,13 +31,32 @@ class OnboardGemma4(_LmmsGemma4):
         max_aspect: declared input domain of the student; out-of-domain inputs are counted and logged.
         blind: replace every image by a mid-grey image of the same size (same prompt, same number of soft tokens, no
             visual information): what the language model answers without seeing (onboard_vlm/eval/suites.py).
+        vision_quant: ``google_w8a8`` = the VLM with Google's own W8A8 vision tower (the quantized teacher's
+            reference, ``onboard_vlm/quant.py``); everything else unchanged. ``google_mobile`` = Google's whole
+            on-device model of ``pretrained`` (its -qat-mobile checkpoint: W8A8 vision tower, its own embed_vision,
+            quantized language model, its own processor), loaded by lmms-eval's code path with
+            ``onboard_vlm.quant.load_google_mobile_vlm`` in place of ``from_pretrained``. Not with ``student_dir``.
         **kwargs: everything lmms-eval's ``gemma4`` accepts (``max_soft_tokens``, ``batch_size``, ...).
     """
 
     def __init__(self, pretrained: str = "google/gemma-4-E2B-it", revision: str | None = None, student_dir: str | None = None,
-                 max_aspect: float = 4.0, blind: bool | str = False, **kwargs: Any) -> None:
+                 max_aspect: float = 4.0, blind: bool | str = False, vision_quant: str | None = None, **kwargs: Any) -> None:
         self.blind = str(blind).lower() in ("1", "true", "yes")
-        if not os.path.isdir(pretrained):  # pin the revision: lmms-eval's loader takes no revision argument
+        if vision_quant not in (None, "", "none", "google_w8a8", "google_mobile"):
+            raise ValueError(f"vision_quant must be google_w8a8 or google_mobile, got {vision_quant!r}")
+        if vision_quant in ("google_w8a8", "google_mobile") and student_dir:
+            raise ValueError("vision_quant replaces the VLM's own vision tower; a grafted student replaces it altogether")
+        model_id = pretrained
+        if vision_quant == "google_mobile":
+            from huggingface_hub import snapshot_download
+
+            from onboard_vlm.quant import QAT_MOBILE
+
+            if model_id not in QAT_MOBILE:
+                raise ValueError(f"vision_quant=google_mobile: Google publishes on-device checkpoints of {sorted(QAT_MOBILE)}, not {model_id!r}")
+            log.info("===> lmms-eval: Google's on-device model %s@%s", *QAT_MOBILE[model_id])
+            pretrained = snapshot_download(QAT_MOBILE[model_id][0], revision=QAT_MOBILE[model_id][1])
+        elif not os.path.isdir(pretrained):  # pin the revision: lmms-eval's loader takes no revision argument
             from huggingface_hub import snapshot_download
 
             from onboard_vlm.teachers.gemma4 import resolve_revision
@@ -52,7 +71,29 @@ class OnboardGemma4(_LmmsGemma4):
         if "device_map" not in kwargs:
             dev = str(kwargs.get("device", "cuda"))
             kwargs["device_map"] = "cuda:0" if dev == "cuda" else dev
-        super().__init__(pretrained=pretrained, **kwargs)
+        if vision_quant == "google_mobile":  # lmms-eval's own loading, with transformers' load of Google's checkpoint fixed
+            import lmms_eval.models.simple.gemma4 as lmms_gemma4
+
+            from onboard_vlm.quant import load_google_mobile_vlm
+
+            auto = lmms_gemma4.AutoModelForImageTextToText
+
+            class _GoogleMobile:
+                @staticmethod
+                def from_pretrained(path: str, **kw: Any):
+                    return load_google_mobile_vlm(model_id, path=path, model_class=auto, **kw)
+
+            lmms_gemma4.AutoModelForImageTextToText = _GoogleMobile
+            try:
+                super().__init__(pretrained=pretrained, **kwargs)
+            finally:
+                lmms_gemma4.AutoModelForImageTextToText = auto
+        else:
+            super().__init__(pretrained=pretrained, **kwargs)
+        if vision_quant == "google_w8a8":
+            from onboard_vlm.quant import load_google_w8a8
+
+            load_google_w8a8(self.model.model.vision_tower, model_id)
         self.student_dir = student_dir
         self.grafted = None
         if student_dir:

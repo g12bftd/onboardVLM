@@ -52,7 +52,12 @@ class BaseDistillationTask(pl.LightningModule):
 
     Args:
         hparams: full run config.
-        optimizer: ``{lr, weight_decay, betas}`` (AdamW; no decay on biases / norms / 1-D tensors).
+        optimizer: ``{lr, weight_decay, betas}`` (AdamW; no decay on biases / norms / 1-D tensors), and
+            ``name``: ``adamw`` (default) | ``sgd`` (``momentum``, default 0);
+            ``method``: how the student is trained (``onboard_vlm/distill/zeroth_order.py``): ``backprop`` (default),
+            ``mezo`` (zeroth-order: two forward passes per step, no backward; ``zo_eps``, ``zo_params: all |
+            norms_head``) or ``ridge_head`` (no optimizer: the output head in closed form after one pass over the
+            stream; ``ridge_alphas``). Both need ``trainer.gradient_clip_val=null`` (Lightning's manual optimization).
         scheduler: ``{warmup_ratio | warmup_steps, min_lr_ratio}`` (linear warmup + cosine, per step).
     """
 
@@ -65,6 +70,19 @@ class BaseDistillationTask(pl.LightningModule):
         self.cfg = cfg
         self.optimizer_cfg = dict(to_plain(optimizer) or {})
         self.scheduler_cfg = dict(to_plain(scheduler) or {})
+        from onboard_vlm.distill.zeroth_order import METHODS, RIDGE_ALPHAS
+
+        oc = self.optimizer_cfg
+        self.method = str(oc.pop("method", "backprop"))
+        self.zo_eps = float(oc.pop("zo_eps", 1e-3))
+        self.zo_params = str(oc.pop("zo_params", "all"))
+        self.ridge_alphas = tuple(float(x) for x in oc.pop("ridge_alphas", RIDGE_ALPHAS))
+        if self.method not in METHODS or self.zo_params not in ("all", "norms_head") or oc.get("name", "adamw") not in ("adamw", "sgd"):
+            raise ValueError(f"task.optimizer: method {self.method!r} (one of {METHODS}), zo_params {self.zo_params!r} (all | norms_head), "
+                             f"name {oc.get('name')!r} (adamw | sgd)")
+        if self.method != "backprop":  # no backward pass: the task steps the optimizer itself
+            self.automatic_optimization = False
+        self.spsa = None
         self._teacher: list[nn.Module] = []  # kept outside the module tree: never saved / optimised / DDP-wrapped
         self._eval_sums: dict[str, dict[str, list[float]]] = {}
         log.info("     distillation type: %s (%s)", self.distillation_type, type(self).__name__)
@@ -112,15 +130,28 @@ class BaseDistillationTask(pl.LightningModule):
         decay = [p for n, p in named if p.ndim >= 2 and "norm" not in n.lower()]
         no_decay = [p for n, p in named if not (p.ndim >= 2 and "norm" not in n.lower())]
         cfg = dict(self.optimizer_cfg)
+        name = cfg.pop("name", "adamw")
         wd = cfg.pop("weight_decay", 0.05)
         lr = cfg.pop("lr", 1e-3)
         betas = tuple(cfg.pop("betas", (0.9, 0.999)))
-        opt = torch.optim.AdamW([{"params": decay, "weight_decay": wd}, {"params": no_decay, "weight_decay": 0.0}], lr=lr, betas=betas, **cfg)
+        groups = [{"params": decay, "weight_decay": wd}, {"params": no_decay, "weight_decay": 0.0}]
+        if self.method == "ridge_head":  # no parameter update: the optimizer only counts steps (closed-form head at the end)
+            name, lr, groups = "none", 0.0, [{"params": params, "weight_decay": 0.0}]
+        if name in ("sgd", "none"):
+            opt = torch.optim.SGD(groups, lr=lr, momentum=float(cfg.pop("momentum", 0.0)))
+        else:
+            opt = torch.optim.AdamW(groups, lr=lr, betas=betas, **cfg)
         total = int(self.trainer.estimated_stepping_batches)
         warm = int(self.scheduler_cfg.get("warmup_steps", 0) or self.scheduler_cfg.get("warmup_ratio", 0.05) * total)
         sched = torch.optim.lr_scheduler.LambdaLR(opt, cosine_warmup_lambda(warm, total, self.scheduler_cfg.get("min_lr_ratio", 0.01)))
-        log.info("     optimizer AdamW lr=%g wd=%g betas=%s | %d tensors with decay, %d without | %.2fM trainable params",
-                 lr, wd, betas, len(decay), len(no_decay), sum(p.numel() for p in params) / 1e6)
+        if self.method == "mezo":
+            from onboard_vlm.distill.zeroth_order import SPSA
+
+            self.spsa = SPSA(params, eps=self.zo_eps, seed=int(self.cfg.get("seed", 0)))
+        log.info("     optimizer %s lr=%g wd=%g%s | %d tensors with decay, %d without | %.2fM trainable params | method %s%s",
+                 {"adamw": "AdamW", "sgd": "SGD", "none": "none"}[name], lr, wd, f" betas={betas}" if name == "adamw" else "",
+                 len(decay), len(no_decay), sum(p.numel() for p in params) / 1e6, self.method,
+                 f" (eps {self.zo_eps:g}, parameters: {self.zo_params})" if self.method == "mezo" else "")
         log.info("     schedule: %d warmup steps + cosine to %g x lr over %d steps", warm, self.scheduler_cfg.get("min_lr_ratio", 0.01), total)
         return {"optimizer": opt, "lr_scheduler": {"scheduler": sched, "interval": "step"}}
 
