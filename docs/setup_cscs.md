@@ -66,6 +66,14 @@ pip install -e ".[data,dev]" && pip install ego4d awscli
 srun --account=<project> --partition=normal --time=00:30:00 bash -c 'python -c "import torch; print(torch.cuda.is_available(), torch.cuda.get_device_name(0))" && python -m pytest -q'
 ```
 
+An environment created before quantization was added lacks Brevitas (PTQ and QAT, `docs/quantization.md`). Add the
+pinned version to `onboardvlm` (`scripts/setup_envs.sh` below does it too, and checks it); `onboardvlm-lmms` only
+evaluates exported students, which never import it:
+
+```bash
+conda activate onboardvlm && pip install "brevitas==0.13.4" && python -c "import brevitas; print(brevitas.__version__)"
+```
+
 **Environments off `$HOME`, and the lmms-eval environment.** A conda environment is ~60,000 files, more than the
 `$HOME` quota allows for two of them. Keep the environments in a directory on scratch (or `/capstor/store`, if your
 project has it), registered with conda, so they are still found by name (`conda activate onboardvlm`, and every

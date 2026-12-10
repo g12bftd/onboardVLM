@@ -143,12 +143,14 @@ def test_scripts_find_the_output_root_without_sourcing_paths(tmp_path):
 
 
 Q = P.replace("_e2b_it_", "_e2b_it_w8a8_")
-COND = {("fp", "fp"): "", ("fp", "qat"): "-w8a8qat", ("w8a8", "fp"): "", ("w8a8", "qat"): "-w8a8qat", ("fp", "ptq"): "-w8a8ptq",
-        ("w8a8", "ptq"): "-w8a8ptq"}
+PTQ_RUNS = (("w8a8", "rtn-pct"), ("w4", "gptq"))
+WEIGHT_BYTES = {"bf16": 60_000_000, "w8a8": 32_000_000, "w4a8": 18_000_000, "w2a8": 11_000_000}
 
 
 def quant_study(tmp):
-    """The quantization study at 8 x 384, seeds 0, 1: six conditions trained / quantized and evaluated, both teachers' references."""
+    """At 8 x 384, seeds 0, 1: the student of either teacher (bf16 / Google's W8A8), trained and evaluated; PTQ runs of
+    the floating-point teacher's students (--study ptq); both teachers' references, the W8A8 teacher's check (v2) and
+    Google's whole on-device model."""
     import torch
     from safetensors.torch import save_file
 
@@ -157,43 +159,40 @@ def quant_study(tmp):
     lmms(out / "trajectories" / "_teacher_e2b_w8a8" / "eval" / "lmms", 0.78)
     lmms(out / "lmms_eval" / "control_full" / "gemma4_mobile_e2b", 0.7)  # Google's mobile model: lmms-eval's --output_path itself
     (out / "checks").mkdir(parents=True)
-    json.dump({"images": 4000, "image_source": "corpus val split", "checks": {
+    json.dump({"version": 2, "images": 4000, "image_source": "corpus val split", "checks": {
         "scales": {"ok": True, "worst_relative_difference": 1e-3}, "int8": {"ok": True, "mismatched": 0},
-        "layers": {"ok": True, "layers": 112, "one_level_apart": 2, "max_difference_in_levels": 1.0},
-        "end2end": {"ok": None, "info": True, "ours_vs_transformers": {"lm_cosine_mean": 0.97}},
+        "tower": {"ok": True, "what": "ours vs transformers' mobile tower", "max_abs_difference": 0.0, "identical_fraction": 1.0},
         "distance": {"ok": None, "info": True, "lm_cosine_mean": 0.9, "per_source": {"cc12m": {"lm_cosine_mean": 0.9}}}},
         "int8_zero_input_fraction": {"mean_over_layers": 0.3, "max": 0.84}}, open(out / "checks" / "quant_teacher_e2b.json", "w"))
     w = torch.arange(6.0).reshape(2, 3)
-    for (t, sq), sfx in COND.items():
+    for t in ("fp", "w8a8"):
         for s in (0, 1):
-            run = f"{P if t == 'fp' else Q}L8_D384_x1-none{sfx}_s{s}"
+            run = f"{P if t == 'fp' else Q}L8_D384_x1-none_s{s}"
             tr = out / "trajectories" / run
-            for st in ([] if sq == "ptq" else ["step_00000000"]) + ["step_00000010"]:
+            for st in ("step_00000000", "step_00000010"):
                 (tr / st).mkdir(parents=True)
-                tensors = {"w": w if st == "step_00000000" else w + s + (t == "w8a8")}
-                if sq != "fp":
-                    tensors["w_scale"] = torch.ones(2, 1)
-                save_file(tensors, str(tr / st / "student.safetensors"))
-                json.dump({"parameters": 30_000_000, "weight_bytes": {"bf16": 60_000_000, "w8a8": 32_000_000}}, open(tr / st / "student_stats.json", "w"))
-            if sq == "ptq":
-                import hashlib
-
-                src = out / "trajectories" / f"{P if t == 'fp' else Q}L8_D384_x1-none_s{s}" / "step_00000010"
-                json.dump({"source": str(src), "source_sha256": hashlib.sha256((src / "student.safetensors").read_bytes()).hexdigest()},
-                          open(tr / "step_00000010" / "ptq.json", "w"))
-            lmms(tr / "step_00000010" / "eval" / "lmms", {"fp": 0.6, "qat": 0.55, "ptq": 0.4}[sq])
-            if (t, sq, s) == ("fp", "qat", 0):
-                lmms(tr / "step_00000000" / "eval" / "lmms", 0.3)
+                save_file({"w": w if st == "step_00000000" else w + s + (t == "w8a8")}, str(tr / st / "student.safetensors"))
+                json.dump({"parameters": 30_000_000, "weight_bytes": WEIGHT_BYTES}, open(tr / st / "student_stats.json", "w"))
+            lmms(tr / "step_00000010" / "eval" / "lmms", 0.6 if t == "fp" else 0.58)
             (out / "students" / run).mkdir(parents=True)
             (out / "students" / run / "student.safetensors").write_bytes(b"x")
-            if sq != "ptq":
-                h = out / "hydra" / "distill" / run / ".hydra"
-                h.mkdir(parents=True)
-                (h / "config.yaml").write_text(f"seed: {s}\nexperiment_name: '{run[:-3] if sq == 'qat' else '${{...}}'}'\nteacher:\n  key: {'e2b_it' if t == 'fp' else 'e2b_it_w8a8'}\n"
-                                               + ("  quant: google_w8a8\n" if t == "w8a8" else "") + "student:\n  init: teacher\n"
-                                               + (f"  quant: {'w8a8' if sq == 'qat' else 'none'}\n" if (t, sq) != ("fp", "fp") else "")
-                                               + "task:\n  optimizer:\n    lr: 0.001\n")
-                (h / "overrides.yaml").write_text(f"- seed={s}\n")
+            h = out / "hydra" / "distill" / run / ".hydra"
+            h.mkdir(parents=True)
+            (h / "config.yaml").write_text(f"seed: {s}\nexperiment_name: '${{...}}'\nteacher:\n  key: {'e2b_it' if t == 'fp' else 'e2b_it_w8a8'}\n"
+                                           + ("  quant: google_w8a8\n" if t == "w8a8" else "") + "student:\n  init: teacher\n  quant: none\n"
+                                           + "task:\n  optimizer:\n    lr: 0.001\n")
+            (h / "overrides.yaml").write_text(f"- seed={s}\n")
+    for fmt, m in PTQ_RUNS:
+        for s in (0, 1):
+            run = f"{P}L8_D384_x1-none-{fmt}ptq-{m}_s{s}"
+            d = out / "trajectories" / run / "step_00000010"
+            d.mkdir(parents=True)
+            save_file({"w": w}, str(d / "student.safetensors"))
+            json.dump({"parameters": 30_000_000, "quant": fmt, "deployed_bytes": WEIGHT_BYTES[fmt if fmt.endswith("a8") else fmt + "a8"],
+                       "weight_bytes": WEIGHT_BYTES}, open(d / "student_stats.json", "w"))
+            lmms(d / "eval" / "lmms", {"w8a8": 0.55, "w4": 0.4}[fmt])
+            (out / "students" / run).mkdir(parents=True)
+            (out / "students" / run / "student.safetensors").write_bytes(b"x")
     return out
 
 
@@ -209,40 +208,42 @@ def test_check_study_quant(tmp_path):
     lines = r.stdout.splitlines()
     assert any(ln.startswith("PASS  teacher") and "Google's W8A8 teacher" in ln for ln in lines)
     assert any(ln.startswith("PASS  teacher") and "Google's on-device model" in ln for ln in lines)
-    assert sum(ln.startswith("PASS  teacher") for ln in lines) == 5  # both references; scales, int8, layers
-    assert all(any(ln.startswith(f"INFO  teacher   {k}") for ln in lines) for k in ("distance", "end2end", "checked on 4000 images", "int8 input"))
-    assert any("8x384 qat student: step 0 identical with either teacher for seeds [0, 1]" in ln for ln in lines)
-    assert any("8x384: the W8A8 student starts from the floating-point student's weights (1 shared tensors equal" in ln for ln in lines)
-    assert sum(ln.startswith("PASS  ptq") for ln in lines) == 4 and sum(ln.startswith("PASS  recipe") for ln in lines) == 7
-    assert any("12 of 12 runs done and evaluated" in ln for ln in lines)
-    assert any(ln.startswith("INFO  weights") and "w8a8 30.52 MiB" in ln for ln in lines)
-    # break it: a teacher-dependent step 0, a PTQ of an older export, another learning rate, a missing evaluation
-    from safetensors.torch import save_file
-    import torch
-
-    save_file({"w": torch.zeros(2, 3), "w_scale": torch.ones(2, 1)}, str(out / "trajectories" / f"{Q}L8_D384_x1-none-w8a8qat_s1" / "step_00000000" / "student.safetensors"))
-    save_file({"w": torch.zeros(2, 3)}, str(out / "trajectories" / f"{P}L8_D384_x1-none_s0" / "step_00000010" / "student.safetensors"))
-    cfg = out / "hydra" / "distill" / f"{Q}L8_D384_x1-none_s1" / ".hydra" / "config.yaml"
-    cfg.write_text(cfg.read_text().replace("lr: 0.001", "lr: 0.01"))
+    assert sum(ln.startswith("PASS  teacher") for ln in lines) == 5  # both references; scales, int8, tower
+    assert any(ln.startswith("PASS  teacher   tower: ours vs transformers' mobile tower") for ln in lines)
+    assert all(any(ln.startswith(f"INFO  teacher   {k}") for ln in lines) for k in ("distance", "checked on 4000 images", "int8 input"))
+    assert any("8x384: step 0 identical with either teacher for seeds [0, 1]" in ln for ln in lines)
+    assert sum(ln.startswith("PASS  recipe") for ln in lines) == 3  # fp s1, w8a8 s0, w8a8 s1 against fp s0
+    assert any("4 of 4 runs trained and evaluated" in ln for ln in lines)
+    # break it: a teacher-dependent step 0, another learning rate, a missing evaluation, an older or failed teacher check
     import shutil
 
-    shutil.rmtree(out / "trajectories" / f"{P}L8_D384_x1-none-w8a8qat_s0" / "step_00000000" / "eval")
+    import torch
+    from safetensors.torch import save_file
+
+    save_file({"w": torch.zeros(2, 3)}, str(out / "trajectories" / f"{Q}L8_D384_x1-none_s1" / "step_00000000" / "student.safetensors"))
+    cfg = out / "hydra" / "distill" / f"{Q}L8_D384_x1-none_s1" / ".hydra" / "config.yaml"
+    cfg.write_text(cfg.read_text().replace("lr: 0.001", "lr: 0.01"))
+    shutil.rmtree(out / "trajectories" / f"{P}L8_D384_x1-none_s1" / "step_00000010" / "eval")
     time.sleep(0.01)  # a later, partial result of one task (the latest result of a task counts)
     lmms(out / "lmms_eval" / "control_full" / "gemma4_mobile_e2b" / "later", 0.7, limit=2, tasks={"pope": SIX["pope"]})
     qc = out / "checks" / "quant_teacher_e2b.json"
     q = json.load(open(qc))
-    del q["image_source"], q["checks"]["layers"]  # an earlier version of the check
+    q["checks"]["tower"]["ok"] = False
     json.dump(q, open(qc, "w"))
     r = qcheck(out)
     fails = [ln for ln in r.stdout.splitlines() if ln.startswith("FAIL")]
     assert r.returncode == 1
     assert any("Google's on-device model" in ln and ln.endswith("missing pope (2 of 4 questions)") for ln in fails)
+    assert any(ln.startswith("FAIL  teacher   tower:") for ln in fails)
+    assert any("8x384: step 0 identical with either teacher for seeds [0]; DIFFERS for [1]" in ln for ln in fails)
+    assert any(f"{Q}L8_D384_x1-none_s1: differs from the floating-point teacher's seed-0 run in task.optimizer.lr: 0.001 -> 0.01" in ln for ln in fails)
+    assert any(f"{P}L8_D384_x1-none_s1/step_00000010: textvqa_val" in ln for ln in fails)
+    q["version"] = 1
+    del q["checks"]["tower"]
+    json.dump(q, open(qc, "w"))
+    fails = [ln for ln in qcheck(out).stdout.splitlines() if ln.startswith("FAIL")]
     assert any("from an earlier version of scripts/check_quant_teacher.py" in ln for ln in fails)
-    assert any(ln.startswith("FAIL  teacher   layers: not in") for ln in fails)
-    assert any("8x384 qat student: step 0 identical with either teacher for seeds [0]; DIFFERS for [1]" in ln for ln in fails)
-    assert any(f"{P}L8_D384_x1-none-w8a8ptq_s0: source" in ln for ln in fails)
-    assert any(f"{Q}L8_D384_x1-none_s1: differs from the floating-point seed-0 run in task.optimizer.lr: 0.001 -> 0.01" in ln for ln in fails)
-    assert any(f"{P}L8_D384_x1-none-w8a8qat_s0/step_00000000: textvqa_val" in ln for ln in fails)
+    assert any(ln.startswith("FAIL  teacher   tower: not in") for ln in fails)
 
 
 def test_raw_scores_quant(tmp_path):
@@ -252,8 +253,10 @@ def test_raw_scores_quant(tmp_path):
     r = subprocess.run([sys.executable, os.path.join(ROOT, "scripts", "raw_scores.py"), "--root", str(out)], capture_output=True, text=True, check=True)
     rows = list(csv.DictReader(open(out / "tables" / "raw_scores.csv")))
     assert rows[1]["model"] == "teacher W8A8 (Google)" and float(rows[1]["pope"]) == 78.0
-    got = {(r["teacher_precision"], r["student_precision"], r["snapshot"], r["seed"]): r for r in rows if r["model"] == "8x384"}
-    assert set(got) == {(t, s, "final", str(i)) for t in ("fp", "w8a8") for s in ("fp", "qat", "ptq") for i in (0, 1)} | {("fp", "qat", "step 0", "0")}
-    assert float(got["w8a8", "ptq", "final", "1"]["chartqa"]) == 40.0 and float(got["fp", "qat", "step 0", "0"]["pope"]) == 30.0
-    assert got["fp", "fp", "final", "0"]["weight_bytes"] == "60000000" and got["w8a8", "qat", "final", "0"]["weight_bytes"] == "32000000"
-    assert "30.5" in r.stdout and "mean ± sd" in r.stdout  # W8A8 weights in MiB; a seed summary per condition
+    got = {(r["teacher_precision"], r["student_precision"], r["ptq_method"], r["seed"]): r for r in rows if r["model"] == "8x384"}
+    assert set(got) == {(t, "fp", "", str(i)) for t in ("fp", "w8a8") for i in (0, 1)} | {("fp", f, m, str(i)) for f, m in PTQ_RUNS for i in (0, 1)}
+    assert all(x["snapshot"] == "final" for x in got.values())
+    assert float(got["w8a8", "fp", "", "1"]["chartqa"]) == 58.0 and float(got["fp", "w4", "gptq", "0"]["pope"]) == 40.0
+    assert got["fp", "fp", "", "0"]["weight_bytes"] == "60000000" and got["fp", "w8a8", "rtn-pct", "0"]["weight_bytes"] == "32000000"
+    assert got["fp", "w4", "gptq", "1"]["weight_bytes"] == "18000000"  # weight-only: the bytes of its a8 counterpart
+    assert "17.2" in r.stdout and "mean ± sd" in r.stdout  # W4 weights in MiB; a seed summary per condition

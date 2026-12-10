@@ -25,11 +25,19 @@ unshared) and one per-layer transformation of its output, identity-initialised (
 ``hidden x hidden`` linear layer, or ``dwconv``, a 3x3 depthwise convolution over the patch grid, MiniViT's choice for
 the MLP). With ``init: teacher``, a group's shared weights are those of the teacher layer its first layer inherits.
 
-Quantization (``quant: w8a8``): the 7 linear layers of every encoder layer in Google's W8A8 format (int8 weights per
-output channel, max |w| / 127 from the current weights; static int8 activations at the student's own clip bounds / 127,
-inherited from the teacher with ``init: teacher``), simulated exactly in training (straight-through estimator: QAT) and
-at evaluation (``onboard_vlm/quant.py``). It is applied after the initialisation, so a W8A8 student starts from the
-same weights as its floating-point counterpart.
+Quantization (``quant: <format>``, ``onboard_vlm/quant``): the format's linears (the 7 of every encoder layer, and the
+head) in Google's layout (``w8a8 w4a8 w2a8 w8 w4 w2``). ``quant_exec`` selects the implementation:
+
+* ``google``: transformers' ``QuantizedLinear`` (the executor of Google's on-device Gemma 4), loaded from a quantized
+  export (``load_student`` sets it); the whole student computes in exact fp32 (no autocast, no TF32) and hands its
+  tokens over in the dtype it was cast to. This is how every quantized student is evaluated.
+* ``fake``: Brevitas fake quantization for QAT, initialised from a quantized export (``quant_init``: a PTQ export,
+  ``scripts/ptq.py``): the float weights start on the export's integer grid, the activation scales are the export's
+  (fixed), the weight scales are the export's (``quant_weight_scale: fixed``) or ``max |w| / (2^(b-1) - 1)`` of the
+  current weights at every step (``dynamic``). At step 0 the QAT student computes exactly what the export computes.
+  Exports of a QAT student are written in Google's layout again.
+
+Quantized students are unshared (``share_every: 1``) and always keep their tensors in fp32.
 
 ``source_layers[j]`` is the teacher layer that student layer ``j`` corresponds to (inherited with ``init:
 teacher``, proportional depth otherwise). ``layer_map: auto`` uses it for the intermediate-layer losses.
@@ -98,7 +106,10 @@ class Gemma4ShrinkStudent(Gemma4ViTStudent):
         out_dim: output width (768: the Gemma 4 E2B / E4B vision width).
         model_id / revision / tiny: the teacher whose config (and weights) are used.
         load_teacher_weights: ``False`` when re-loading an export (weights come from the checkpoint).
-        quant: ``none`` | ``w8a8`` (QAT / PTQ in Google's W8A8 format, see the module docstring).
+        quant: ``none`` or a format of :data:`onboard_vlm.quant.FORMATS` (module docstring).
+        quant_exec: ``google`` (a quantized export, evaluation) | ``fake`` (Brevitas, QAT from ``quant_init``).
+        quant_init: QAT only: the quantized export to start from.
+        quant_weight_scale: QAT only: ``fixed`` (the export's) | ``dynamic`` (absmax of the current weights).
     """
 
     def __init__(
@@ -120,6 +131,9 @@ class Gemma4ShrinkStudent(Gemma4ViTStudent):
         share_every: int = 1,
         share_transform: str = "linear",
         quant: str = "none",
+        quant_exec: str = "fake",
+        quant_init: str | None = None,
+        quant_weight_scale: str = "fixed",
         **_: object,
     ):
         nn.Module.__init__(self)
@@ -127,10 +141,14 @@ class Gemma4ShrinkStudent(Gemma4ViTStudent):
 
         if init not in ("random", "teacher"):
             raise ValueError(f"init must be random or teacher, got {init!r}")
-        from onboard_vlm.quant import QUANT_MODES
+        from onboard_vlm.quant import FORMATS
 
-        if quant not in QUANT_MODES:
-            raise ValueError(f"quant must be one of {QUANT_MODES}, got {quant!r}")
+        if quant != "none" and quant not in FORMATS:
+            raise ValueError(f"quant must be none or one of {FORMATS}, got {quant!r}")
+        if quant_exec not in ("fake", "google") or quant_weight_scale not in ("fixed", "dynamic"):
+            raise ValueError(f"quant_exec fake | google and quant_weight_scale fixed | dynamic, got {quant_exec!r}, {quant_weight_scale!r}")
+        if quant != "none" and int(share_every) != 1:
+            raise ValueError("quantization formats are defined for unshared encoders (share_every: 1)")
         if int(share_every) < 1 or share_transform not in ("linear", "dwconv", "none"):
             raise ValueError(f"share_every >= 1 and share_transform in linear | dwconv | none, got {share_every}, {share_transform!r}")
         tcfg = teacher_vision_config(model_id, revision, tiny)
@@ -181,18 +199,48 @@ class Gemma4ShrinkStudent(Gemma4ViTStudent):
                     self.head.weight[self._sel["chans"], torch.arange(h)] = float(np.sqrt(out_dim / h))
         else:
             self.source_layers = [int(round((j + 1) * T / L)) - 1 for j in range(L)]  # proportional depth
-        self.quant = quant
-        if quant == "w8a8":  # after the initialisation; when re-loading an export the scales come from the checkpoint
-            from onboard_vlm.quant import quantize_linears
+        self.quant, self.quant_exec = quant, quant_exec
+        self._io_dtype: torch.dtype | None = None
+        if quant != "none" and quant_exec == "google":  # an export's tensors are loaded next (load_student)
+            from onboard_vlm.quant.google import to_executor
 
-            quantize_linears(self.encoder, weight_scale="minmax", require_ranges=load_teacher_weights)
+            to_executor(self, quant)
+        elif quant != "none":
+            from onboard_vlm.quant.brevitas_quant import init_qat
+
+            if quant_init is None and load_teacher_weights:
+                raise ValueError("QAT (quant_exec: fake) starts from a quantized export: set student.quant_init (scripts/ptq.py)")
+            init_qat(self, quant, quant_init, quant_weight_scale)
         if grad_checkpointing:
             self.encoder.gradient_checkpointing_enable(gradient_checkpointing_kwargs={"use_reentrant": False})
         share = f", {L // self.share_every + bool(L % self.share_every)} weight sets shared by {self.share_every} layers + {share_transform}" \
             if self.share_every > 1 else ""
         log.info("     student gemma4_shrink: %d of %d layers x %d of %d wide (heads %d, MLP %d)%s, init=%s%s%s -> %s", L, T, h, H, heads,
                  inter, share, init, f" (layers {self.source_layers}, width {width_selection})" if init == "teacher" else f" (seed {init_seed})",
-                 ", W8A8 linears (int8 weights and activations)" if quant == "w8a8" else "", describe_module(self))
+                 f", {quant} ({'Google executor, exact fp32' if quant_exec == 'google' else f'Brevitas QAT from {quant_init}'})" if quant != "none" else "",
+                 describe_module(self))
+
+    def forward(self, *args, **kwargs):  # noqa: D102
+        if self.quant == "none" or self.quant_exec != "google":
+            return super().forward(*args, **kwargs)
+        from onboard_vlm.quant.exact import exact_fp32
+
+        with exact_fp32():
+            out = super().forward(*args, **kwargs)
+        if self._io_dtype is not None:  # hand over in the dtype this student was cast to (e.g. the VLM's bf16)
+            out.tokens = out.tokens.to(self._io_dtype)
+            out.intermediate_tokens = {k: v.to(self._io_dtype) for k, v in out.intermediate_tokens.items()}
+        return out
+
+    def _apply(self, fn, recurse=True):  # noqa: D102
+        """A quantized student keeps every tensor in fp32: a dtype cast moves it and sets the output dtype only."""
+        if getattr(self, "quant", "none") != "none":
+            ref = next(self.parameters())
+            probe = fn(torch.zeros((), dtype=torch.float32, device=ref.device))
+            if isinstance(probe, torch.Tensor) and probe.dtype != torch.float32:
+                self._io_dtype = probe.dtype if probe.is_floating_point() else None
+                return super()._apply(lambda t: t.to(probe.device), recurse)
+        return super()._apply(fn, recurse)
 
     def _leader(self, j: int) -> int:
         """The layer whose attention / MLP weights layer ``j`` uses (itself when nothing is shared)."""

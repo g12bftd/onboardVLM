@@ -11,6 +11,7 @@ pillow>=10
 numpy
 requests
 huggingface_hub[cli]>=0.30
+brevitas==0.13.4  # PTQ / QAT (onboard_vlm/quant); pinned: the code relies on its quantizers' internals
 # data preparation
 datasets>=3.0
 av>=12

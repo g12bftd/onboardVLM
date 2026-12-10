@@ -42,16 +42,21 @@ def test_tracker_counts_new_tensors_only():
 
 def test_w8a8_and_bf16_bytes_are_googles():
     """The W8A8 weight bytes of the teacher-size encoder are those of Google's own W8A8 vision tower, exactly; the bf16
-    bytes those of Google's bf16 tower without its clip bounds (buffers, not weights)."""
+    bytes those of Google's bf16 tower without its clip bounds (buffers, not weights). 4 / 2 bits: the int8 weights
+    packed two / four per byte, the rest unchanged."""
     from transformers.models.gemma4.configuration_gemma4 import Gemma4VisionConfig
     from transformers.models.gemma4.modeling_gemma4 import Gemma4VisionModel
 
-    from onboard_vlm.quant import w8a8_weight_bytes
+    from onboard_vlm.quant import weight_bytes
 
     with torch.device("meta"):
         tower = Gemma4VisionModel(Gemma4VisionConfig(**E2B_VISION))
-    assert w8a8_weight_bytes(tower) == GOOGLE_W8A8_TOWER
+    assert weight_bytes(tower, "w8a8") == GOOGLE_W8A8_TOWER
     assert 2 * sum(p.numel() for p in tower.parameters()) == GOOGLE_BF16_TOWER - 448 * 2
+    int8_weights = 16 * (4 * 768 * 768 + 3 * 768 * 3072)
+    assert weight_bytes(tower, "w4a8") == GOOGLE_W8A8_TOWER - int8_weights // 2
+    assert weight_bytes(tower, "w2a8") == GOOGLE_W8A8_TOWER - 3 * int8_weights // 4
+    assert weight_bytes(tower, "w4") == weight_bytes(tower, "w4a8")  # the same tensors (activation scales 0)
 
 
 @pytest.fixture(scope="module")
@@ -64,7 +69,7 @@ def tiny_memory(tmp_path_factory):
 
 
 def test_vision_memory_script(tiny_memory):
-    from onboard_vlm.quant import w8a8_weight_bytes
+    from onboard_vlm.quant import weight_bytes
     from onboard_vlm.students.gemma4_shrink import Gemma4ShrinkStudent
 
     d = json.load(open(f"{tiny_memory}.json"))
@@ -73,7 +78,8 @@ def test_vision_memory_script(tiny_memory):
     for r in rows:  # exact integers, consistent with the models
         m = Gemma4ShrinkStudent(r["layers"], r["width"], init="random", tiny={"vision_hidden": 48, "vision_layers": 3}, out_dim=48)
         assert r["params"] == sum(p.numel() for p in m.parameters()) and r["weight_bytes_bf16"] == 2 * r["params"]
-        assert r["weight_bytes_w8a8"] == w8a8_weight_bytes(m) < r["weight_bytes_bf16"]
+        assert r["weight_bytes_w8a8"] == weight_bytes(m, "w8a8") < r["weight_bytes_bf16"]
+        assert r["weight_bytes_w2a8"] == weight_bytes(m, "w2a8") < r["weight_bytes_w4a8"] == weight_bytes(m, "w4a8") < r["weight_bytes_w8a8"]
         assert r["patches"] == r["token_budget"] * 9 and r["input_bytes"] == r["patches"] * (768 * 2 + 2 * 8)
         assert r["activation_peak_tracked_bytes"] > 0 and isinstance(r["activation_peak_tracked_bytes"], int)
         assert r["total_bf16_bytes"] == r["weight_bytes_bf16"] + r["activation_peak_tracked_bytes"]

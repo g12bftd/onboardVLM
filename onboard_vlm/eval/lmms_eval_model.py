@@ -31,8 +31,9 @@ class OnboardGemma4(_LmmsGemma4):
         max_aspect: declared input domain of the student; out-of-domain inputs are counted and logged.
         blind: replace every image by a mid-grey image of the same size (same prompt, same number of soft tokens, no
             visual information): what the language model answers without seeing (onboard_vlm/eval/suites.py).
-        vision_quant: ``google_w8a8`` = the VLM with Google's own W8A8 vision tower (the quantized teacher's
-            reference, ``onboard_vlm/quant.py``); everything else unchanged. ``google_mobile`` = Google's whole
+        vision_quant: ``google_w8a8`` = the VLM with Google's own W8A8 vision tower (the quantized teacher:
+            :func:`onboard_vlm.quant.load_google_vision_tower`, transformers' ``QuantizedLinear`` in exact fp32,
+            docs/quantization.md); everything else unchanged. ``google_mobile`` = Google's whole
             on-device model of ``pretrained`` (its -qat-mobile checkpoint: W8A8 vision tower, its own embed_vision,
             quantized language model, its own processor), loaded by lmms-eval's code path with
             ``onboard_vlm.quant.load_google_mobile_vlm`` in place of ``from_pretrained``. Not with ``student_dir``.
@@ -91,9 +92,11 @@ class OnboardGemma4(_LmmsGemma4):
         else:
             super().__init__(pretrained=pretrained, **kwargs)
         if vision_quant == "google_w8a8":
-            from onboard_vlm.quant import load_google_w8a8
+            from onboard_vlm.quant import load_google_vision_tower, run_in_exact_fp32
 
-            load_google_w8a8(self.model.model.vision_tower, model_id)
+            tower = self.model.model.vision_tower
+            load_google_vision_tower(tower, model_id)
+            run_in_exact_fp32(tower, next(self.model.model.embed_vision.parameters()).dtype)
         self.student_dir = student_dir
         self.grafted = None
         if student_dir:

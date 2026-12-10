@@ -256,6 +256,14 @@ class VisionStudent(nn.Module, ABC):
     layer_dims: dict[int, int]
     batch_invariant: bool = True
 
+    def _apply(self, fn, recurse=True):  # noqa: D102
+        """Dtype casts (``student.to(bfloat16)`` when grafted into the bf16 VLM) keep the RoPE tables fp32, as in
+        Google's own bf16 tower and in training (``onboard_vlm/utils/rope.py``)."""
+        from onboard_vlm.utils.rope import keep_rope_fp32
+
+        parent = super()._apply
+        return keep_rope_fp32(self, lambda: parent(fn, recurse))
+
     @abstractmethod
     def forward(
         self,

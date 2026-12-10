@@ -13,24 +13,37 @@
 * resumed     runs that were resumed from a checkpoint after a time limit or failure (INFO);
 * datasets    the Hugging Face dataset and cached revision of every task (INFO, for the paper).
 
-``--study quant`` checks the quantization study instead (``submit_shrink_study.sh --study quant``), at ``--sizes``:
+``--study quant`` checks the teacher-precision study instead (``submit_shrink_study.sh --study quant``), at ``--sizes``:
 
 * teacher     Google's W8A8 teacher reference (trajectories/_teacher_<key>_w8a8) and Google's whole on-device model
               (lmms_eval/control_full/gemma4_mobile_<key>) have every task on the full split; the checks of
               scripts/check_quant_teacher.py on the real checkpoints and corpus val images (<root>/checks/quant_teacher_<key>.json):
-              every W8A8 layer of ours = transformers' own of Google's model (up to one-level rounding ties), the student
-              scale rule = Google's scales, Google's int8 = round(bf16 / scale); end-to-end agreement and the W8A8
-              tower's distance to the bf16 one (INFO); a file written by an earlier version of the check, or one
-              without scales / int8 / layers, FAILs;
+              our W8A8 teacher tower = transformers' own load of Google's mobile tower (bit-identical, both exact fp32),
+              Google's activation-scale rule max(|lo|/128, hi/127) on the bf16 clip ranges = Google's stored scales,
+              Google's int8 = round(bf16 / scale); the W8A8 tower's distance to the bf16 one (INFO); a file of an earlier
+              version of the check, or one without scales / int8 / tower, FAILs;
 * step 0      the teacher's precision does not change the initialisation: a student's step-0 export is the same file
-              with either teacher, for every seed; a W8A8 student starts from the weights of the floating-point one
-              (same tensors, plus its scales);
-* ptq         every PTQ run was made from its source run's final trajectory export as it is now (sha256 in ptq.json);
-* recipe      every run of every condition was trained with the configuration of the floating-point student of the
-              floating-point teacher (seed 0, same size), but for seed, name, the student's precision and the teacher;
-* complete    every run of the 6 conditions trained (PTQ: quantized) and evaluated: the final export of every run, the
-              step 0 of the W8A8 student of the floating-point teacher on the lowest seed;
-* weights     the bytes of the deployed weights per size and precision (INFO, student_stats.json).
+              with either teacher, for every seed;
+* recipe      every run was trained with the configuration of the student of the floating-point teacher (seed 0, same
+              size), but for seed, name and the teacher;
+* complete    every run of both teachers trained and its final export evaluated.
+
+``--study ptq_select`` / ``--study ptq`` check the post-training quantization (``submit_shrink_study.sh --study ptq_select
+| ptq``; scripts/ptq.py) of the floating-point students at ``--sizes`` (or ``grid``), for ``--formats`` x ``--methods``
+(weight-only formats take the weight part) and the calibration set of ``--calib-images`` / ``--calib-seed``:
+
+* source      every PTQ run was made from its source run's exports as they are now: its last trajectory export and its
+              final export (sha256 in ptq.json);
+* export      every export reloads as evaluation loads it (Google's executor) and computes what the Brevitas model it was
+              written from computes (ptq.json's export check), with the format and method of its name;
+* calibration every PTQ run of a calibration set used the same images (manifest sha256), drawn from the training split;
+              the val images, from the val split, are the same for every run; the versions of Brevitas / transformers /
+              torch (INFO: one set expected);
+* val         (INFO) the val fidelity (``fid_lm_cos`` of E1, against the teacher, on corpus val images) of every format
+              and method, mean over seeds, next to the floating-point student's, per size; per format, the method with the
+              highest val fid_lm_cos at each size: the one to choose for --study ptq (val, never test or benchmarks);
+* complete    every PTQ run quantized (``--study ptq``: and its last export evaluated on every task);
+* weights     the bytes of the deployed weights per size and format (INFO, student_stats.json).
 
 ``--study zo`` checks the study without backpropagation (``submit_shrink_study.sh --study zo``), at ``--sizes``, for
 backpropagation (the grid's runs), MeZO (``-mezo``, ``--zo-lr``), MeZO on norms + head (``-mezonh``, ``--zo-lr-nh``,
@@ -48,6 +61,8 @@ default ``--zo-lr``) and the closed-form ridge head (``-ridge``):
     python scripts/check_study.py                 # $ONBOARD_VLM_OUT (scripts/paths.sh, sourced or not); the 20-size grid, seeds 0-2, both inits
     python scripts/check_study.py --depths 8 --widths 384 --seeds 0,1,2 --inits teacher
     python scripts/check_study.py --study quant --sizes 16x768,12x512,8x384,4x256
+    python scripts/check_study.py --study ptq_select --sizes 16x768,12x512,8x384,4x256 --seeds 0
+    python scripts/check_study.py --study ptq --sizes 8x384 --formats w4a8 --methods gptq-pct
     python scripts/check_study.py --study zo --sizes 12x512,8x384,4x256 --zo-lr 0.0001
 """
 
@@ -59,6 +74,7 @@ import hashlib
 import json
 import os
 import re
+import statistics
 import sys
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
@@ -70,12 +86,13 @@ from onboard_vlm.eval.suites import task_list  # noqa: E402
 from onboard_vlm.utils.paths import project_env  # noqa: E402
 
 IGNORED = {"seed", "student.init", "experiment_name", "resume_ckpt", "validate_at_start"}
-QUANT_IGNORED = {"student.quant", "teacher.key", "teacher.quant"}  # what a quantization condition changes
+QUANT_IGNORED = {"teacher.key", "teacher.quant"}  # what the teacher-precision condition changes
 ZO_IGNORED = {"task.optimizer.method", "task.optimizer.name", "task.optimizer.zo_params", "task.optimizer.lr", "trainer.gradient_clip_val",
               "trainer.check_val_every_n_epoch", "trainer.val_check_interval", "callbacks.trajectory.fractions"}  # what a method changes
 ZO_METHODS = {"": ("backprop", None), "-mezo": ("mezo", "all"), "-mezonh": ("mezo", "norms_head"), "-ridge": ("ridge_head", None)}
 DEFAULTS = {"student.quant": "none"}  # keys added after earlier runs were trained: their value then
-CONDITIONS = [("fp", "fp"), ("fp", "qat"), ("w8a8", "fp"), ("w8a8", "qat"), ("fp", "ptq"), ("w8a8", "ptq")]  # (teacher, student)
+TEACHERS = ("fp", "w8a8")  # the teacher precisions of --study quant
+PTQ_FORMATS, PTQ_METHODS = "w8a8,w4a8,w2a8,w8,w4,w2", "rtn-clip,rtn-pct,mse-pct,gptq-pct,qronos-pct"  # submit_shrink_study.sh's ptq_select defaults
 RESULTS: list[str] = []
 
 
@@ -126,7 +143,8 @@ def recipe_diff(ref: str, path: str, ignored: set[str]) -> list[str]:
     return [f"{k}: {get(base, k)} -> {get(cfg, k)}" for k in sorted(set(base) | set(cfg)) if k not in ignored and get(base, k) != get(cfg, k)]
 
 
-QUANT_TEACHER_CHECKS = ("scales", "int8", "layers")  # the pass / fail checks of scripts/check_quant_teacher.py (the others are INFO)
+QUANT_TEACHER_CHECKS = ("scales", "int8", "tower")  # the pass / fail checks of scripts/check_quant_teacher.py (the others are INFO)
+QUANT_TEACHER_VERSION = 2  # of scripts/check_quant_teacher.py's checks
 
 
 def missing_in(lmms_dir: str, tasks: list[str]) -> list[str]:
@@ -176,14 +194,23 @@ def main() -> None:
     p.add_argument("--seeds", default="0,1,2")
     p.add_argument("--inits", default="teacher,random")
     p.add_argument("--teacher", default="e2b")
-    p.add_argument("--study", default="grid", choices=["grid", "quant", "zo"])
-    p.add_argument("--sizes", default=None, help="--study quant / zo: <layers>x<width>, comma-separated "
+    p.add_argument("--study", default="grid", choices=["grid", "quant", "ptq_select", "ptq", "zo"])
+    p.add_argument("--sizes", default=None, help="--study quant / ptq / zo: <layers>x<width>, comma-separated, or grid (--depths x --widths) "
                    "(default 16x768,12x512,8x384,4x256 / 12x512,8x384,4x256)")
+    p.add_argument("--formats", default=None, help=f"--study ptq / ptq_select: formats (ptq_select default {PTQ_FORMATS})")
+    p.add_argument("--methods", default=None, help=f"--study ptq / ptq_select: PTQ methods (ptq_select default {PTQ_METHODS})")
+    p.add_argument("--calib-images", type=int, default=512, help="--study ptq / ptq_select: as given to the launcher")
+    p.add_argument("--calib-seed", type=int, default=0, help="--study ptq / ptq_select: as given to the launcher")
     p.add_argument("--zo-lr", default=None, help="--study zo: MeZO's learning rate (all parameters), as given to the launcher")
     p.add_argument("--zo-lr-nh", default=None, help="--study zo: MeZO's learning rate for norms + head (default --zo-lr)")
     p.add_argument("--tag", default="onboard_vlm", help="logger name (config tag): <root>/logs/<tag>/<run>/metrics.csv")
     a = p.parse_args()
     a.sizes = a.sizes or ("12x512,8x384,4x256" if a.study == "zo" else "16x768,12x512,8x384,4x256")
+    if a.sizes == "grid":
+        a.sizes = ",".join(f"{L}x{D}" for D in a.widths.split(",") for L in a.depths.split(","))
+    if a.study == "ptq" and not (a.formats and a.methods):
+        p.error("--study ptq needs the --formats and --methods the study was submitted with")
+    a.formats, a.methods = a.formats or PTQ_FORMATS, a.methods or PTQ_METHODS
     if a.study == "zo" and not a.zo_lr:
         p.error("--study zo needs --zo-lr (the MeZO learning rate the study was submitted with)")
     env = dict(os.environ) if a.root else project_env()
@@ -193,8 +220,8 @@ def main() -> None:
     seeds = [int(s) for s in a.seeds.split(",")]
     sizes = [(int(L), int(D)) for L in a.depths.split(",") for D in a.widths.split(",")]
     teacher = os.path.join(out, "trajectories", f"_teacher_{a.teacher}", "eval", "lmms")
-    if a.study in ("quant", "zo"):
-        (quant_checks if a.study == "quant" else zo_checks)(a, out, tasks, seeds)
+    if a.study in ("quant", "ptq_select", "ptq", "zo"):
+        {"quant": quant_checks, "ptq_select": ptq_checks, "ptq": ptq_checks, "zo": zo_checks}[a.study](a, out, tasks, seeds)
         n_fail = RESULTS.count("FAIL")
         print(f"\n{RESULTS.count('PASS')} passed, {n_fail} failed")
         sys.exit(1 if n_fail else 0)
@@ -293,13 +320,13 @@ def main() -> None:
 
 
 def quant_checks(a, out: str, tasks: list[str], seeds: list[int]) -> None:
-    """The quantization study's checks (module docstring)."""
+    """The teacher-precision study's checks (module docstring)."""
     key = a.prefix.split("_")[1] + "_it"  # lit_e2b_it_... -> e2b_it
     sizes = [tuple(int(x) for x in z.split("x")) for z in a.sizes.split(",")]
 
-    def run(L: int, D: int, tq: str, sq: str, s: int) -> str:
+    def run(L: int, D: int, tq: str, s: int) -> str:
         pre = a.prefix if tq == "fp" else a.prefix.replace(f"_{key}_", f"_{key}_w8a8_", 1)
-        return f"{pre}L{L}_D{D}_x1-none{ {'fp': '', 'qat': '-w8a8qat', 'ptq': '-w8a8ptq'}[sq] }_s{s}"
+        return f"{pre}L{L}_D{D}_x1-none_s{s}"
 
     def steps(r: str) -> list[str]:
         return sorted(glob.glob(os.path.join(out, "trajectories", r, "step_*")))
@@ -313,7 +340,7 @@ def quant_checks(a, out: str, tasks: list[str], seeds: list[int]) -> None:
         report("FAIL", "teacher", f"no {qc} (scripts/check_quant_teacher.py; submit_shrink_study.sh --study quant submits it)")
     else:
         qres = json.load(open(qc))
-        if "image_source" not in qres:  # written by an earlier version of the check (synthetic images, other criteria)
+        if qres.get("version") != QUANT_TEACHER_VERSION:
             report("FAIL", "teacher", f"{qc} is from an earlier version of scripts/check_quant_teacher.py: run submit_shrink_study.sh --study quant "
                    "again (it submits the current check)")
         else:
@@ -335,75 +362,143 @@ def quant_checks(a, out: str, tasks: list[str], seeds: list[int]) -> None:
            + ("every task on the full split" if not bad else "missing " + ", ".join(bad)))
 
     for L, D in sizes:
-        # step 0: the same initialisation for either teacher; the W8A8 student starts from the floating-point one's weights
-        for sq in ("fp", "qat"):
-            pairs = [(s, run(L, D, "fp", sq, s), run(L, D, "w8a8", sq, s)) for s in seeds]
-            pairs = [(s, x, y) for s, x, y in pairs if steps(x) and steps(y) and os.path.basename(steps(x)[0]) == "step_00000000" == os.path.basename(steps(y)[0])]
-            if pairs:
-                same = [s for s, x, y in pairs if sha256(os.path.join(steps(x)[0], "student.safetensors")) == sha256(os.path.join(steps(y)[0], "student.safetensors"))]
-                report("PASS" if len(same) == len(pairs) else "FAIL", "step 0", f"{L}x{D} {sq} student: step 0 identical with either teacher for seeds "
-                       f"{same}" + ("" if len(same) == len(pairs) else f"; DIFFERS for {[s for s, _, _ in pairs if s not in same]}"))
-        fp0, q0 = run(L, D, "fp", "fp", min(seeds)), run(L, D, "fp", "qat", min(seeds))
-        if steps(fp0) and steps(q0):
-            ok, msg = same_start(os.path.join(steps(fp0)[0], "student.safetensors"), os.path.join(steps(q0)[0], "student.safetensors"))
-            report("PASS" if ok else "FAIL", "step 0", f"{L}x{D}: the W8A8 student starts from the floating-point student's weights ({msg})")
-        # ptq: made from the source's final trajectory export as it is now
-        for t in ("fp", "w8a8"):
-            for s in seeds:
-                src, r = run(L, D, t, "fp", s), run(L, D, t, "ptq", s)
-                if not steps(r):
-                    continue
-                info = json.load(open(os.path.join(steps(r)[-1], "ptq.json")))
-                cur = os.path.join(steps(src)[-1], "student.safetensors") if steps(src) else ""
-                ok = cur and os.path.abspath(os.path.dirname(cur)) == info["source"] and sha256(cur) == info["source_sha256"]
-                report("PASS" if ok else "FAIL", "ptq", f"{r}: " + ("quantized from the final export of its source" if ok else
-                       f"source {info['source']} is not the source's final export {os.path.dirname(cur) or '(none)'}, or it changed since"))
-        # recipe: every condition against the floating-point student of the floating-point teacher, seed 0
-        ref = os.path.join(out, "hydra", "distill", run(L, D, "fp", "fp", 0), ".hydra", "config.yaml")
+        # step 0: the same initialisation for either teacher
+        pairs = [(s, run(L, D, "fp", s), run(L, D, "w8a8", s)) for s in seeds]
+        pairs = [(s, x, y) for s, x, y in pairs if steps(x) and steps(y) and os.path.basename(steps(x)[0]) == "step_00000000" == os.path.basename(steps(y)[0])]
+        if pairs:
+            same = [s for s, x, y in pairs if sha256(os.path.join(steps(x)[0], "student.safetensors")) == sha256(os.path.join(steps(y)[0], "student.safetensors"))]
+            report("PASS" if len(same) == len(pairs) else "FAIL", "step 0", f"{L}x{D}: step 0 identical with either teacher for seeds "
+                   f"{same}" + ("" if len(same) == len(pairs) else f"; DIFFERS for {[s for s, _, _ in pairs if s not in same]}"))
+        # recipe: every run against the student of the floating-point teacher, seed 0
+        ref = os.path.join(out, "hydra", "distill", run(L, D, "fp", 0), ".hydra", "config.yaml")
         if os.path.isfile(ref):
-            for t, sq in CONDITIONS:
+            for t in TEACHERS:
                 for s in seeds:
-                    r = run(L, D, t, sq, s)
+                    r = run(L, D, t, s)
                     f = os.path.join(out, "hydra", "distill", r, ".hydra", "config.yaml")
-                    if sq == "ptq" or (t, sq, s) == ("fp", "fp", 0) or not os.path.isfile(f):
+                    if (t, s) == ("fp", 0) or not os.path.isfile(f):
                         continue
                     diff = recipe_diff(ref, f, IGNORED | QUANT_IGNORED)
-                    report("PASS" if not diff else "FAIL", "recipe", f"{r}: " + ("same configuration but for seed / name / precision / teacher" if not diff
-                           else "differs from the floating-point seed-0 run in " + "; ".join(diff)))
+                    report("PASS" if not diff else "FAIL", "recipe", f"{r}: " + ("same configuration but for seed / name / teacher" if not diff
+                           else "differs from the floating-point teacher's seed-0 run in " + "; ".join(diff)))
         else:
-            report("INFO", "recipe", f"{L}x{D}: no saved configuration of {run(L, D, 'fp', 'fp', 0)} to compare with")
+            report("INFO", "recipe", f"{L}x{D}: no saved configuration of {run(L, D, 'fp', 0)} to compare with")
 
-    # complete: trained (or quantized) and evaluated
+    # complete: trained and evaluated
     todo, resumed, n = [], [], 0
     for L, D in sizes:
-        for t, sq in CONDITIONS:
+        for t in TEACHERS:
             for s in seeds:
-                r, n = run(L, D, t, sq, s), n + 1
+                r, n = run(L, D, t, s), n + 1
                 if not os.path.isfile(os.path.join(out, "students", r, "student.safetensors")):
-                    todo.append(f"{r}: not {'quantized' if sq == 'ptq' else 'trained'}")
+                    todo.append(f"{r}: not trained")
                     continue
-                st = steps(r)
-                need = st[-1:] + (st[:1] if (t, sq) == ("fp", "qat") and s == min(seeds) and len(st) > 1 else [])
-                for d in need:
+                for d in steps(r)[-1:]:
                     bad = missing_tasks(d, tasks)
                     if bad:
                         todo.append(f"{r}/{os.path.basename(d)}: {', '.join(bad)}")
                 ov = os.path.join(out, "hydra", "distill", r, ".hydra", "overrides.yaml")
                 if os.path.isfile(ov) and "resume_ckpt=" in open(ov).read():
                     resumed.append(r)
-    report("PASS" if not todo else "FAIL", "complete", f"{n - len({x.split(':')[0].split('/')[0] for x in todo})} of {n} runs done and evaluated"
+    report("PASS" if not todo else "FAIL", "complete", f"{n - len({x.split(':')[0].split('/')[0] for x in todo})} of {n} runs trained and evaluated"
            + ("" if not todo else ": missing " + "; ".join(todo[:12]) + (f"; ... ({len(todo)} in all)" if len(todo) > 12 else "")))
     report("INFO", "resumed", f"{len(resumed)} run(s) resumed from a checkpoint" + (f": {', '.join(resumed)}" if resumed else ""))
-    for L, D in sizes:  # weights: bytes of the deployed weights
-        got = {}
-        for t, sq in CONDITIONS:
-            for s in seeds:
-                for d in steps(run(L, D, t, sq, s))[-1:]:
+
+
+def ptq_checks(a, out: str, tasks: list[str], seeds: list[int]) -> None:
+    """The post-training quantization study's checks (module docstring)."""
+    sys.path.insert(0, os.path.join(ROOT, "scripts"))
+    from ptq import ptq_name
+
+    from onboard_vlm.quant import get_format
+    from onboard_vlm.quant.ptq import methods_for
+
+    sizes = [tuple(int(x) for x in z.split("x")) for z in a.sizes.split(",")]
+    plan = [(f, m) for f in a.formats.split(",") for m in methods_for(get_format(f), a.methods.split(","))]
+
+    def src(L: int, D: int, s: int) -> str:
+        return f"{a.prefix}L{L}_D{D}_x1-none_s{s}"
+
+    def steps(r: str) -> list[str]:
+        return sorted(glob.glob(os.path.join(out, "trajectories", r, "step_*")))
+
+    calib, val, versions, todo, n = {}, {}, {}, [], 0
+    fid: dict[tuple[int, int, str, str], list[float]] = {}  # (L, D, format, method) -> val fid_lm_cos of the final exports, per seed
+    fid_fp: dict[tuple[int, int, int], float] = {}  # (L, D, seed) -> the source's (floating point, bf16)
+    wbytes: dict[tuple[int, int], dict[str, int]] = {}
+    for L, D in sizes:
+        for s in seeds:
+            source = src(L, D, s)
+            for fmt, method in plan:
+                r, n = ptq_name(source, fmt, method, a.calib_images, a.calib_seed), n + 1
+                final = os.path.join(out, "students", r)
+                if not os.path.isfile(os.path.join(final, "student.safetensors")):
+                    todo.append(f"{r}: not quantized")
+                    continue
+                for d, sd in ((steps(r)[-1:] or [None])[0], (steps(source)[-1:] or [None])[0]), (final, os.path.join(out, "students", source)):
+                    if d is None or sd is None:
+                        report("FAIL", "source", f"{r}: no trajectory export of the PTQ run or of its source {source}")
+                        continue
                     try:
-                        got.update({k: v for k, v in json.load(open(os.path.join(d, "student_stats.json"))).get("weight_bytes", {}).items() if v})
+                        info = json.load(open(os.path.join(d, "ptq.json")))
                     except (OSError, ValueError):
+                        report("FAIL", "source", f"{d}: no ptq.json")
+                        continue
+                    cur = os.path.join(sd, "student.safetensors")
+                    ok = os.path.isfile(cur) and info["source"] == os.path.abspath(sd) and sha256(cur) == info["source_sha256"]
+                    report("PASS" if ok else "FAIL", "source", f"{os.path.relpath(d, out)}: " + ("quantized from " if ok else "NOT from ")
+                           + f"{os.path.relpath(sd, out)} as it is now" + ("" if ok else f" (ptq.json: {info['source']})"))
+                    c = info.get("export_check", {})
+                    okx = bool(c.get("ok")) and (info.get("format"), info.get("method")) == (fmt, method)
+                    report("PASS" if okx else "FAIL", "export", f"{os.path.relpath(d, out)}: {info.get('format')} {info.get('method')}, executor vs Brevitas "
+                           f"relative MSE {c.get('executor_vs_brevitas_relative_mse', float('nan')):.1e} on {c.get('images', '?')} images, "
+                           f"{100 * c.get('exactly_equal_fraction', 0):.2f}% identical")
+                    cal = info.get("calibration", {})
+                    calib.setdefault((cal.get("manifest_sha256"), cal.get("split"), cal.get("images"), cal.get("seed")), []).append(r)
+                    v = info.get("val")
+                    if v:
+                        val.setdefault((v.get("manifest_sha256"), v.get("split"), v.get("teacher")), []).append(r)
+                        if d == final:
+                            fid.setdefault((L, D, fmt, method), []).append(v["quantized"]["fid_lm_cos"])
+                            fid_fp[(L, D, s)] = v["float_bf16"]["fid_lm_cos"]
+                    else:
+                        report("FAIL", "val", f"{os.path.relpath(d, out)}: no val fidelity in ptq.json (scripts/ptq.py --val_images > 0)")
+                    versions.setdefault(json.dumps(info.get("versions", {}), sort_keys=True), []).append(r)
+                    try:
+                        st = json.load(open(os.path.join(d, "student_stats.json")))
+                        wbytes.setdefault((L, D), {})[fmt] = int(st["deployed_bytes"])
+                        wbytes[(L, D)].setdefault("bf16", int(st["weight_bytes"]["bf16"]))
+                    except (OSError, ValueError, KeyError, TypeError):
                         pass
-        report("INFO", "weights", f"{L}x{D}: " + (", ".join(f"{k} {v / 2**20:.2f} MiB ({v} bytes)" for k, v in sorted(got.items())) or "no student_stats.json yet"))
+                if a.study == "ptq":
+                    for d in steps(r)[-1:]:
+                        bad = missing_tasks(d, tasks)
+                        if bad:
+                            todo.append(f"{r}/{os.path.basename(d)}: {', '.join(bad)}")
+    for (sha, split, k, seed), rs in calib.items():
+        report("PASS" if split == "train" and len(calib) == 1 else "FAIL", "calibration",
+               f"{len(rs)} export(s): {k} {split} images (seed {seed}, manifest {str(sha)[:12]})" + ("" if len(calib) == 1 else "; MORE THAN ONE CALIBRATION SET"))
+    for (sha, split, teacher), rs in val.items():
+        report("PASS" if split == "val" and len(val) == 1 else "FAIL", "calibration",
+               f"val fidelity of {len(rs)} export(s): {split} images (manifest {str(sha)[:12]}), teacher {teacher}" + ("" if len(val) == 1 else "; MORE THAN ONE VAL SET"))
+    for v, rs in versions.items():
+        report("INFO", "calibration", f"{len(rs)} export(s) made with {v}")
+    for L, D in sizes:  # val: per format, the methods by val fidelity (mean over seeds)
+        fp = [fid_fp[(L, D, s)] for s in seeds if (L, D, s) in fid_fp]
+        if fp:
+            report("INFO", "val", f"{L}x{D} floating point (bf16): val fid_lm_cos {statistics.mean(fp):.4f} ({len(fp)} seed(s))")
+        for fmt in a.formats.split(","):
+            got = {m: fid[(L, D, f, m)] for f, m in plan if f == fmt and (L, D, f, m) in fid}
+            if not got:
+                continue
+            best = max(got, key=lambda m: statistics.mean(got[m]))
+            report("INFO", "val", f"{L}x{D} {fmt}: " + ", ".join(f"{m} {statistics.mean(v):.4f}" + (f" ± {statistics.stdev(v):.4f}" if len(v) > 1 else "")
+                                                                 for m, v in sorted(got.items(), key=lambda x: -statistics.mean(x[1])))
+                   + f" -> best on val: {best}" + ("" if len(got) == len([1 for f, _ in plan if f == fmt]) else " (NOT ALL METHODS DONE)"))
+    report("PASS" if not todo else "FAIL", "complete", f"{n - len({x.split(':')[0].split('/')[0] for x in todo})} of {n} PTQ runs quantized"
+           + (" and evaluated" if a.study == "ptq" else "") + ("" if not todo else ": missing " + "; ".join(todo[:12]) + (f"; ... ({len(todo)} in all)" if len(todo) > 12 else "")))
+    for (L, D), b in sorted(wbytes.items()):
+        report("INFO", "weights", f"{L}x{D}: " + ", ".join(f"{k} {v / 2**20:.2f} MiB ({v} bytes)" for k, v in sorted(b.items())))
 
 
 def zo_checks(a, out: str, tasks: list[str], seeds: list[int]) -> None:

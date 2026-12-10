@@ -6,9 +6,12 @@ budget (``--budgets``, a ``--frame`` camera frame resized exactly like Gemma 4's
 * ``params``                    vision-encoder parameters (the tower + the student's output head; shared weights once;
                                 Gemma 4's ``embed_vision`` projection into the LM is part of the LM, not counted);
 * ``weight_bytes_bf16``         the weights in bf16 (2 bytes / parameter);
-* ``weight_bytes_w8a8``         the weights in Google's W8A8 format (``onboard_vlm/quant.py``): int8 linears, fp32
+* ``weight_bytes_w8a8``         the weights in Google's W8A8 format (``onboard_vlm/quant``): int8 linears, fp32
                                 per-channel weight scales and activation scales, bf16 rest. Exact: for 16 x 768 it is
                                 184,374,144 bytes, the bytes of Google's own W8A8 vision tower (E2B and E4B, tested);
+* ``weight_bytes_w4a8`` / ``_w2a8``  the same with the encoder's linears at 4 / 2 bits (packed two / four per byte in
+                                Google's layout; the student's output head stays 8-bit): the bytes of a W4 / W2 export
+                                (``scripts/ptq.py``), activations quantized or not;
 * ``resident_bytes``            what the bf16 model occupies on the GPU (allocator): weights + buffers;
 * ``input_bytes``               the patch sequence (``pixel_values`` bf16 + positions int64, padded to the budget's
                                 ``budget x 9`` patches as Gemma 4's processor does);
@@ -115,7 +118,7 @@ def main() -> None:
     a = p.parse_args()
     from onboard_vlm.geometry import build_teacher_patches, target_size
     from onboard_vlm.interfaces import POOLING_KERNEL
-    from onboard_vlm.quant import w8a8_weight_bytes
+    from onboard_vlm.quant import weight_bytes
 
     dev = torch.device(a.device)
     H, W = (int(x) for x in a.frame.split("x"))
@@ -131,7 +134,7 @@ def main() -> None:
                     base = torch.cuda.memory_allocated(dev)
                 with torch.random.fork_rng(devices=[]):
                     m = build(L, D, attn, a.model_id, tiny)
-                info = {"params": sum(q.numel() for q in m.parameters()), "weight_bytes_w8a8": w8a8_weight_bytes(m)}
+                info = {"params": sum(q.numel() for q in m.parameters()), **{f"weight_bytes_{f}": weight_bytes(m, f) for f in ("w8a8", "w4a8", "w2a8")}}
                 info["weight_bytes_bf16"] = 2 * info["params"]
                 m = m.to(dev, torch.bfloat16)
                 if dev.type == "cuda":
@@ -151,7 +154,8 @@ def main() -> None:
                     rows.append(r)
                     del pv, pos
                     print(f"[memory] {attn:5s} {L:>2}x{D:<4} {b:>4} tokens: weights {info['weight_bytes_bf16'] / MIB:7.1f} MiB bf16 / "
-                          f"{info['weight_bytes_w8a8'] / MIB:6.1f} MiB W8A8, activations {act / MIB:8.1f} MiB "
+                          f"{info['weight_bytes_w8a8'] / MIB:6.1f} W8 / {info['weight_bytes_w4a8'] / MIB:6.1f} W4 / {info['weight_bytes_w2a8'] / MIB:6.1f} W2, "
+                          f"activations {act / MIB:8.1f} MiB "
                           f"(tracked {r['activation_peak_tracked_bytes'] / MIB:8.1f})", flush=True)
                 del m
     env = {"device": str(dev), "gpu": torch.cuda.get_device_name(dev) if dev.type == "cuda" else platform.processor() or platform.machine(),
@@ -168,14 +172,14 @@ def main() -> None:
         w.writerows(rows)
     with open(a.out + ".md", "w") as f:
         f.write(f"# Vision-encoder memory, batch 1 ({env['gpu']}, torch {env['torch']}; {a.frame} frame; MiB = 2^20 bytes)\n\n")
-        f.write("Weights: bytes in bf16 / in Google's W8A8 format. Activations: peak memory of one forward pass of the bf16 encoder "
+        f.write("Weights: bytes in bf16 / in Google's format with 8-, 4-, 2-bit linears. Activations: peak memory of one forward pass of the bf16 encoder "
                 f"({'CUDA allocator' if dev.type == 'cuda' else 'live tensors'}), by token budget. Total @280: weights + activations "
                 "(W8A8: W8A8 weights + the bf16 activations).\n")
         budgets = sorted({r["token_budget"] for r in rows})
         for attn in a.attn.split(","):
-            f.write(f"\n## attention: {attn}\n\n| encoder | params (M) | weights bf16 | weights W8A8 | "
+            f.write(f"\n## attention: {attn}\n\n| encoder | params (M) | weights bf16 | weights W8 | weights W4 | weights W2 | "
                     + " | ".join(f"activations @{b}" for b in budgets) + " | total bf16 @280 | total W8A8 weights @280 |\n")
-            f.write("|" + "---|" * (6 + len(budgets)) + "\n")
+            f.write("|" + "---|" * (8 + len(budgets)) + "\n")
             for L in depths:
                 for D in widths:
                     rs = {r["token_budget"]: r for r in rows if r["attn"] == attn and (r["layers"], r["width"]) == (L, D)}
@@ -183,6 +187,7 @@ def main() -> None:
                     act = lambda r: r.get("activation_peak_bytes", r["activation_peak_tracked_bytes"])  # noqa: E731
                     t280 = rs.get(280)
                     f.write(f"| {r0['model']} | {r0['params'] / 1e6:.1f} | {r0['weight_bytes_bf16'] / MIB:.1f} | {r0['weight_bytes_w8a8'] / MIB:.1f} | "
+                            f"{r0['weight_bytes_w4a8'] / MIB:.1f} | {r0['weight_bytes_w2a8'] / MIB:.1f} | "
                             + " | ".join(f"{act(rs[b]) / MIB:.1f}" for b in budgets) + " | "
                             + (f"{t280['total_bf16_bytes'] / MIB:.1f} | {t280['total_w8a8_weights_bytes'] / MIB:.1f} |" if t280 else "- | - |") + "\n")
     print(f"[memory] {len(rows)} rows -> {a.out}.json / .csv / .md ({env['seconds']} s)")

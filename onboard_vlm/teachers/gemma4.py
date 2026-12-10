@@ -16,7 +16,8 @@ byte-identical in E2B, E4B, base and ``-it``. The teacher choice only changes ``
 (768->1536 for E2B, 768->2560 for E4B) and, for logit distillation, the language model.
 
 ``quant: google_w8a8`` makes the vision tower Google's own W8A8 one (int8 weights and static int8 activations, from
-the ``-qat-mobile`` release of the same model, ``onboard_vlm/quant.py``); ``embed_vision`` stays the bf16 checkpoint's.
+the ``-qat-mobile`` release of the same model), loaded into transformers' own ``QuantizedLinear`` and computed in exact
+fp32 (``onboard_vlm/quant``); ``embed_vision`` stays the bf16 checkpoint's.
 """
 
 from __future__ import annotations
@@ -133,7 +134,8 @@ class Gemma4Teacher(VisionTeacher, nn.Module):
         attn_implementation: passed to ``from_pretrained``.
         tiny: build a tiny randomly initialised model with the same classes (tests / dry runs only).
         quant: ``None`` (the checkpoint's bf16 vision tower) or ``google_w8a8`` (Google's W8A8 vision tower of the
-            same model, :func:`onboard_vlm.quant.load_google_w8a8`); ``quant_path``: a local file in Google's format.
+            same model, :func:`onboard_vlm.quant.load_google_vision_tower`, in exact fp32; its outputs in ``dtype``);
+            ``quant_path``: a local file in Google's format.
     """
 
     def __init__(
@@ -160,13 +162,14 @@ class Gemma4Teacher(VisionTeacher, nn.Module):
         if tiny is not None or config is not None:
             from transformers import Gemma4Config, Gemma4ForConditionalGeneration
 
+            from onboard_vlm.utils.rope import to_dtype
             from onboard_vlm.utils.tiny import tiny_gemma4_config
 
             cfg = tiny_gemma4_config(**tiny) if tiny is not None else (Gemma4Config(**config) if isinstance(config, dict) else config)
             if getattr(cfg, "vision_config", None) is None:
                 raise EncoderFreeTeacherError("config has no vision_config (encoder-free model); it cannot be a vision teacher")
             log.info("===> Building tiny random Gemma 4 teacher (tests / dry runs)")
-            vlm = Gemma4ForConditionalGeneration(cfg).to(torch_dtype).eval()
+            vlm = to_dtype(Gemma4ForConditionalGeneration(cfg), torch_dtype).eval()  # as from_pretrained: RoPE tables fp32
             self.model_id, self.revision = None, None
         else:
             self.revision = resolve_revision(model_id, revision)
@@ -177,11 +180,12 @@ class Gemma4Teacher(VisionTeacher, nn.Module):
         self.embed_vision = vlm.model.embed_vision
         self.quant_source = None
         if self.quant == "google_w8a8":
-            from onboard_vlm.quant import load_google_w8a8
+            from onboard_vlm.quant import load_google_vision_tower, run_in_exact_fp32
 
             if self.model_id is None and quant_path is None:
                 raise ValueError("quant=google_w8a8 of a tiny teacher needs quant_path (a file in Google's format)")
-            self.quant_source = load_google_w8a8(self.vision_tower, self.model_id or "tiny", path=quant_path)["source"]
+            self.quant_source = load_google_vision_tower(self.vision_tower, self.model_id or "tiny", path=quant_path)["source"]
+            run_in_exact_fp32(self.vision_tower, torch_dtype)
         if load == "vlm":
             self.vlm: nn.Module | None = vlm
         else:
@@ -227,7 +231,7 @@ class Gemma4Teacher(VisionTeacher, nn.Module):
             pooled, lengths = pool_patch_states(h, inputs.pixel_position_ids, self.pooling_kernel_size)
             if lengths != list(inputs.image_token_lengths):
                 raise RuntimeError(f"pooled lengths {lengths} != {inputs.image_token_lengths}")
-            inter[i] = pooled
+            inter[i] = pooled.to(out.last_hidden_state.dtype)
         return TeacherVisionOutput(tokens=out.last_hidden_state, intermediate_tokens=inter, image_token_lengths=list(inputs.image_token_lengths))
 
     def project_to_lm(self, tokens: torch.Tensor) -> torch.Tensor:

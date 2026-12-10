@@ -38,8 +38,9 @@ at 16 x 768).
 | `init` | 8 x 384: teacher-uniform, teacher-first, random | does inheriting the teacher's weights matter, and how? |
 | `grid --init random` | the grid, randomly initialised (`student.init=random`, runs `..._x1-none-random_s<seed>`) | what distillation alone reaches, without the teacher's weights |
 | `checks` | no training: lmms-eval's constant-answer dummy model and its own Gemma 4 on every benchmark of `--lmms-tasks` | what the scores are checked against (`scripts/check_study.py`) |
-| `memory` | no training: every encoder of `--depths` x `--widths` on one GPU (`scripts/vision_memory.py`) | parameters, weight bytes (bf16, Google's W8A8), peak activation memory per token budget (sdpa / eager), in bytes -> `tables/vision_memory.{json,csv,md}` |
-| `quant` | `--sizes` (16x768, 12x512, 8x384, 4x256) x (fp \| Google's W8A8 teacher) x (fp \| W8A8 QAT \| W8A8 PTQ student) | what quantizing the teacher and / or the student costs ([quantization.md](quantization.md)) |
+| `memory` | no training: every encoder of `--depths` x `--widths` on one GPU (`scripts/vision_memory.py`) | parameters, weight bytes (bf16, Google's format with 8 / 4 / 2-bit linears), peak activation memory per token budget (sdpa / eager), in bytes -> `tables/vision_memory.{json,csv,md}` |
+| `quant` | `--sizes` (16x768, 12x512, 8x384, 4x256) x (fp \| Google's W8A8 teacher), floating-point students | what distilling from the quantized teacher costs ([quantization.md](quantization.md)) |
+| `ptq_select`, `ptq` | no training: post-training quantization (Brevitas, Google's format) of the students at `--sizes`, `--formats` (w8a8, w4a8, w2a8, w8, w4, w2) x `--methods`; seed 0 and val fidelity only, then the chosen methods on every seed, evaluated | what 8 / 4 / 2-bit weights and int8 activations cost each size, and which PTQ method to use ([quantization.md](quantization.md)) |
 | `zo_lr`, `zo` | MeZO (all parameters / norms + head) and a closed-form ridge head vs backpropagation, at 12x512, 8x384, 4x256 | distillation without backpropagation ([no_backprop.md](no_backprop.md)) |
 
 Run names spell out the teacher whose LM-input space is distilled into, the input recipe, the objective, the learning

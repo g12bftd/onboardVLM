@@ -49,3 +49,41 @@ def write_video(path: str, num_frames: int = 30, fps: int = 10, size: tuple[int,
                 c.mux(p)
         for p in s.encode():
             c.mux(p)
+
+
+# ---------------------------------------------------------------------------------------------- quantization
+# A tiny teacher-initialised gemma4_shrink student: 2 of the tiny teacher's 3 layers, 24 of its 48 channels, a 24 -> 48 head.
+QUANT_STUDENT = {"name": "gemma4_shrink", "num_hidden_layers": 2, "hidden_size": 24, "tiny": {}, "init": "teacher", "out_dim": 48}
+
+
+def patches(seed: int, h: int = 96, w: int = 144):
+    """One unpadded image as the vision encoders receive it: (pixel_values [1, P, 768], positions [1, P, 2])."""
+    from onboard_vlm.geometry import build_teacher_patches
+
+    g = torch.Generator().manual_seed(seed)
+    return build_teacher_patches([torch.rand(3, h, w, generator=g)])
+
+
+def set_clip_ranges(tower) -> None:
+    """Finite clip ranges on a Gemma 4 vision tower's clipped linears, varied per linear (Gemma 4's real checkpoints
+    have them; the tiny random one has infinite ones)."""
+    from onboard_vlm.quant.formats import clipped_linears
+
+    for i, (_, w) in enumerate(clipped_linears(tower)):
+        if not hasattr(w, "input_min"):  # quantized (Google's tower): the int8 grid clips, no float ranges
+            continue
+        w.input_min.fill_(-3.0 - i % 2), w.input_max.fill_(3.0), w.output_min.fill_(-6.0), w.output_max.fill_(6.0 + i % 2)
+
+
+@pytest.fixture
+def bounded_teacher(monkeypatch):
+    """Every Gemma4Teacher built in the test has finite clip ranges (a teacher-initialised student inherits them)."""
+    from onboard_vlm.teachers import gemma4
+
+    orig = gemma4.Gemma4Teacher.__init__
+
+    def init(self, *a, **k):
+        orig(self, *a, **k)
+        set_clip_ranges(self.vision_tower)
+
+    monkeypatch.setattr(gemma4.Gemma4Teacher, "__init__", init)

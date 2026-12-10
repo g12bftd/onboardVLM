@@ -104,7 +104,7 @@ run_fidelity.py  run_probe.py  run_eval.py  run_lmms_eval.py  run_profile.py  ru
 scripts/  eval_general.sh  aggregate_results.py    # E3 general suite; paper tables with CIs
 scripts/  paths.sh  check_data.py  slurm/                       # data layout, status, batch jobs (submit_data_pipeline.sh)
 make_datasets/prepare_all.sh                       # every dataset: download -> processed, in order
-docs/  protocol.md  preliminary.md  shrink_study.md  setup_cscs.md  design.md  corpus.md  datasets.md  metrics.md
+docs/  protocol.md  preliminary.md  shrink_study.md  setup_cscs.md  design.md  corpus.md  datasets.md  metrics.md  quantization.md
 ```
 
 ## Install
@@ -277,4 +277,11 @@ pytest
   * E1 end to end;
   * bootstrap, paired and McNemar statistics, and table aggregation;
   * blocklisting of the evaluation image sets;
-* every YAML preset and experiment, plus grafted `generate()` for images and video.
+* every YAML preset and experiment, plus grafted `generate()` for images and video;
+* quantization (`docs/quantization.md`):
+  * Brevitas' quantized model and Google's `QuantizedLinear` executor bit-identical for every 2 / 4 / 8-bit
+    format, weight scale and activation calibration;
+  * PTQ exports (RTN, MSE, GPTQ, Qronos) reloaded exactly, QAT starting from them, the W8A8 teacher equal to
+    transformers' own load of Google's tower;
+  * calibration and selection images drawn from the runs' own train / val splits;
+* bf16 casts keeping RoPE frequency tables in fp32, as transformers loads them.

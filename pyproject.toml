@@ -22,6 +22,7 @@ dependencies = [
     "numpy",
     "requests",
     "huggingface_hub>=0.30",
+    "brevitas==0.13.4",  # PTQ / QAT (onboard_vlm/quant); pinned: the code relies on its quantizers' internals (tests/test_quant.py)
 ]
 
 [project.optional-dependencies]

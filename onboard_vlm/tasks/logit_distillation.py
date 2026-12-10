@@ -63,10 +63,11 @@ class LogitDistillationTask(BaseDistillationTask):
         if tcfg.get("tiny") is not None:
             from transformers import Gemma4ForConditionalGeneration
 
+            from onboard_vlm.utils.rope import to_dtype
             from onboard_vlm.utils.tiny import tiny_gemma4_config
 
             with stage("Building tiny random Gemma 4 VLM (tests / dry runs)", log):
-                vlm = Gemma4ForConditionalGeneration(tiny_gemma4_config(**tcfg["tiny"])).to(torch_dtype).eval()
+                vlm = to_dtype(Gemma4ForConditionalGeneration(tiny_gemma4_config(**tcfg["tiny"])), torch_dtype).eval()
         else:
             from onboard_vlm.teachers.gemma4 import load_gemma4_vlm
 

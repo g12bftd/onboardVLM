@@ -63,12 +63,12 @@ NAMES = [  # experiment names of the studies -> label fields
                r"(?:_w(?P<w>[\d.e+-]+))?_lr(?P<lr>[\d.e+-]+)_)?L(?P<L>\d+)_D(?P<D>\d+)_(?P<init>[a-z]+)_(?P<ls>[^-]+)-(?P<ws>.+)$"),
     re.compile(r"lit_(?:(?P<teacher>e\db_(?:it|base)(?:_w8a8)?)_)?(?:(?P<inp>full280|full|aspect|crop)_)?(?P<obj>[A-Za-z_]+?)"
                r"(?:_w(?P<w>[\d.e+-]+))?_mx(?P<mx>[\d.]+)(?:_lr(?P<lr>[\d.e+-]+))?_L(?P<L>\d+)_D(?P<D>\d+)"
-               r"_x(?P<k>\d+)-(?P<tr>[a-z]+)(?:-(?P<var>random|w8a8qat|w8a8ptq|mezo|mezonh|ridge))?$"),
+               r"_x(?P<k>\d+)-(?P<tr>[a-z]+)(?:-(?P<var>random|mezo|mezonh|ridge|(?P<fmt>w[248](?:a8)?)ptq-(?P<ptq>(?:rtn|mse|gptq|qronos)"
+               r"(?:-(?:clip|pct|mse|max))?(?:-c\d+)?(?:-cs\d+)?)))?$"),
 ]
-VARIANT_FIELDS = {  # run-name suffix -> derived label fields (init, student precision, training method)
-    None: ("teacher", "fp", "backprop"), "random": ("random", "fp", "backprop"), "w8a8qat": ("teacher", "w8a8 QAT", "backprop"),
-    "w8a8ptq": ("teacher", "w8a8 PTQ", "backprop"), "mezo": ("teacher", "fp", "MeZO"), "mezonh": ("teacher", "fp", "MeZO norms+head"),
-    "ridge": ("teacher", "fp", "ridge head"),
+VARIANT_FIELDS = {  # run-name suffix -> derived label fields (init, student precision, training method); PTQ: name_fields
+    None: ("teacher", "fp", "backprop"), "random": ("random", "fp", "backprop"), "mezo": ("teacher", "fp", "MeZO"),
+    "mezonh": ("teacher", "fp", "MeZO norms+head"), "ridge": ("teacher", "fp", "ridge head"),
 }
 
 
@@ -80,7 +80,10 @@ def name_fields(config: str) -> dict:
         return {}
     fields = {k: _num(v) for k, v in nm.groupdict().items() if v is not None}
     if config.startswith("lit_"):
-        fields["init"], fields["sprec"], fields["method"] = VARIANT_FIELDS[nm.group("var")]
+        if nm.group("fmt"):  # scripts/ptq.py: <run>-<format>ptq-<method>; the PTQ method in the "ptq" field
+            fields["init"], fields["sprec"], fields["method"] = "teacher", f"{nm.group('fmt')} PTQ", "backprop"
+        else:
+            fields["init"], fields["sprec"], fields["method"] = VARIANT_FIELDS[nm.group("var")]
         fields["tprec"] = "w8a8" if str(fields.get("teacher", "")).endswith("_w8a8") else "fp"
         fields.setdefault("var", "")
     return fields
@@ -601,7 +604,7 @@ def main() -> None:
     p.add_argument("--runs", nargs="+", required=True, help="experiment-name globs (all seeds of each are used)")
     p.add_argument("--out", required=True)
     p.add_argument("--label", default="{L} layers x {D}", help="series label from the fields of the name: L, D, init, ls, ws "
-                   "(shrink_*) or obj, w, mx, L, D, k, tr, init, sprec, tprec, method (lit_*), and teacher, inp, lr (both)")
+                   "(shrink_*) or obj, w, mx, L, D, k, tr, init, sprec, tprec, method, fmt, ptq (lit_*), and teacher, inp, lr (both)")
     p.add_argument("--order", default=None, help="numeric field that orders the series (one hue, light -> dark)")
     p.add_argument("--teacher_dir", default=None, help="trajectory_eval.py --teacher output (reference lines)")
     p.add_argument("--vlm", default=None, help="E3 / general suite measured in this VLM (e2b_it | e4b_it): a run distilled for "

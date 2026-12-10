@@ -129,6 +129,12 @@ Logit distillation of seed *s* starts from the embedding export of seed *s*.
 
 * Every evaluation set at every budget of the domain, in deployment precision (bf16), with
   shape-exact batches.
+* bf16 means bf16 parameters with fp32 RoPE frequency tables (`inv_freq`, `original_inv_freq`), exactly as
+  transformers' `from_pretrained(dtype=bfloat16)` loads Google's tower and as students train (fp32 parameters
+  under bf16 autocast). `module.to(bfloat16)` would round the tables (≤2⁻⁹ relative, ~0.1 rad at position 50 for
+  the highest frequency); every student cast and the tiny test teacher keep them fp32 (`onboard_vlm/utils/rope.py`,
+  `VisionStudent._apply`, `tests/test_grafted_vlm.py::test_bf16_casts_keep_rope_tables_fp32`). Evaluations of float
+  students grafted before this fix (December 2026) used bf16-rounded tables and are re-run.
 * Sets:
   * in-distribution: the corpus test split per group;
   * held out: COCO val2017, ADE20K val, ImageNet-1k val, DocVQA val, InfographicVQA val,

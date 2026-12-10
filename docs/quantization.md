@@ -1,13 +1,16 @@
-# Quantization: Google's W8A8 vision tower, quantized teachers and students
+# Quantization: Google's format, Brevitas PTQ / QAT, and the quantized teacher
 
-The study (`submit_shrink_study.sh --study quant`) is the cartesian product (floating-point | quantized teacher) x
-(floating-point | quantized student). The quantized teacher is Google's own quantized vision tower. The quantized
-student uses Google's format. Code: `onboard_vlm/quant.py`. Checks: `scripts/check_quant_teacher.py` and
-`scripts/check_study.py --study quant`.
+Code: `onboard_vlm/quant/` (`formats.py`, `brevitas_quant.py`, `google.py`, `exact.py`, `ptq.py`), `scripts/ptq.py`.
+Checks: `scripts/check_quant_teacher.py`, `scripts/check_study.py --study quant | ptq_select | ptq`, `tests/test_quant.py`.
+Studies (`scripts/slurm/submit_shrink_study.sh`):
+
+- `quant`: the teacher's precision;
+- `ptq_select`, then `ptq`: post-training quantization of the students, the method chosen on the val split;
+- QAT: implemented (section 7); its study follows from the PTQ results.
 
 ## 1. How Google quantizes Gemma 4 E2B / E4B
 
-The following was read off the checkpoints at the pinned revisions in `onboard_vlm/quant.py`.
+Read off the checkpoints at the pinned revisions (`onboard_vlm/quant/google.py`, `QAT_MOBILE`).
 
 | release | language model | vision tower |
 |---|---|---|
@@ -15,83 +18,198 @@ The following was read off the checkpoints at the pinned revisions in `onboard_v
 | `-qat-w4a16-ct` (compressed-tensors, vLLM) | int4 weights | bf16 (every vision module in `ignore`) |
 | `-qat-mobile-transformers` (on-device, "wNa8o8") | 2 / 4 / 8-bit weights, static int8 activations, int8 KV cache | **W8A8** |
 
-**Google's W8A8 vision tower** has the following format:
+**Google's W8A8 vision tower** has this format:
 
-- **Quantized linears.** Each of the 7 linears of every encoder layer (q, k, v, o, gate, up, down) is quantized.
+- **What is quantized: the 7 linears of every encoder layer** (q, k, v, o, gate, up, down).
   - Weights are int8, with one symmetric fp32 `weight_scale` per output channel.
-  - Activations are static, symmetric int8 at the input and at the output of the linear, each with one fp32 scale
-    per tensor (`input_activation_scale`, `output_activation_scale`).
-  - The patch embedder, the norms, attention, the softmax and `embed_vision` stay in floating point.
-- **The activation scales are Gemma 4's own clip bounds.** The bf16 checkpoint's clipped linears store ranges of
-  [-128 s, 127 s], and the rule `s = max(|min| / 128, max / 127)` gives Google's stored scale for all 224 ranges.
-  The only difference is the bf16 rounding of the bounds, below 0.5%.
-- **The int8 weights are `round(bf16 weight / weight_scale)` of the bf16 release.** This holds for all
-  150,994,944 weights, so the vision weights themselves were not retrained. The scales are 1.5–2x the per-channel
-  max / 127. The q / k norms are rebalanced, which changes nothing: with int8 weights and Google's norms the tower
-  equals the bf16 one, cos 1.0000.
-- **Sizes.** The tower stores 184,374,144 bytes in W8A8 against 334,730,112 in bf16 (`w8a8_weight_bytes`, tested).
-  E2B and E4B share the same vision tower.
-- **The mobile `embed_vision` was retrained** (fp32). It differs from the bf16 one: LM cos 0.956 on the same
-  tokens.
+  - Activations are static symmetric int8 at the linear's input and output, each with one fp32 scale per tensor
+    (`input_activation_scale`, `output_activation_scale`).
+- **What stays floating point (bf16 in the checkpoint):** the patch embedder, the position table, every norm, the
+  attention matmuls (QK^T and attention x V, no scales stored for them) with their softmax, the residual adds, the
+  pooler, and `embed_vision`.
+- **The activation scales are Gemma 4's own clip ranges.** The bf16 checkpoint's clipped linears store ranges of
+  [-128 s, 127 s]. The rule `s = max(|min| / 128, max / 127)` gives Google's stored scale for all 224 ranges, up to
+  the bf16 rounding of the bounds (< 0.5%).
+- **The int8 weights are `round(bf16 weight / weight_scale)` of the bf16 release.** This holds for all 150,994,944
+  weights, so the vision weights were not retrained. The scales are 1.5–2x the per-channel `max |w| / 127`: they come
+  from Google's QAT, not from an absmax rule. The q / k norms are rebalanced, which changes nothing: with int8
+  weights and Google's norms the tower equals the bf16 one, cos 1.0000.
+- **Size.** 184,374,144 bytes in W8A8 against 334,730,112 in bf16 (`weight_bytes(model, "w8a8")`, tested). E2B and
+  E4B share this tower.
+- **The mobile `embed_vision` was retrained** (fp32). It differs from the bf16 one: LM cos 0.956 on the same tokens.
+- **transformers runs it** with `integrations/gemma_quant.py`. `QuantizedLinear` computes
+  `srq(F.linear(srq(x, s_in), q_w * s_w), s_out)`, where `srq(x, s) = clamp(round(x / s), -128, 127) * s`.
+  2- and 4-bit weights are packed into uint8 (four / two per byte).
 
-## 2. PTQ or QAT
+## 2. Formats
 
-**QAT is the method; PTQ is a baseline.**
+`quant: <format>` of a `gemma4_shrink` student (`onboard_vlm/quant/formats.py`):
 
-- **QAT** (`student.quant=w8a8`, runs `<name>-w8a8qat`):
-  - the student trains in Google's format from step 0, with straight-through rounding;
-  - weight scales are `max |w| / 127` per output channel, recomputed from the current weights at every step (the
-    `memoryless_minmax` observer of Google's compressed-tensors release);
-  - activation scales come from the student's own inherited clip bounds, with Google's rule.
+| format | encoder linears (7 per layer) | their activations | output head (D -> 768, when D < 768) |
+|---|---|---|---|
+| `w8a8` | int8 per output channel | static int8 in and out, per tensor | int8 weights, int8 input, float output |
+| `w4a8` | int4 per output channel (packed 2 / byte) | static int8 in and out | same |
+| `w2a8` | int2 per output channel (packed 4 / byte) | static int8 in and out | same |
+| `w8` / `w4` / `w2` | as above | floating point (activation scales 0) | int8 weights, float input |
 
-  The distillation loss therefore sees the deployed arithmetic.
-- **PTQ** (`scripts/ptq_export.py`, runs `<name>-w8a8ptq`) applies exactly that quantization to a trained
-  floating-point student, without training. It is evaluated only.
+- **Everything else stays as in Google's tower**: floating point, stored in bf16. That covers the patch embedder,
+  norms, attention matmuls and softmax, residuals and pooling. The quantized arithmetic is exactly Google's, so the
+  W8A8 student is in the format of Google's own W8A8 tower.
+- **The head keeps 8-bit weights** at every bit width. It feeds `embed_vision` directly and is one linear, so 8 bits
+  cost almost nothing in bytes.
+- **The layout is Google's**: transformers' `QuantizedLinear` (`num_bits` 8 / 4 / 2) loads an export as it loads
+  Google's checkpoint.
+- **Bytes**: the export's exact bytes are `student_stats.json`'s `deployed_bytes`. Every size's 8 / 4 / 2-bit
+  weights are in `scripts/vision_memory.py`.
+- **Weight-only formats** isolate what activation quantization costs. Their exports store zero activation scales,
+  which transformers treats as "not quantized".
 
-The comparison shows what training in the format buys. Google's own release points the same way: its weights are
-round-to-nearest, but its scales and the rest of the model come from QAT. Section 4 shows why PTQ alone can be
-costly for this format.
+## 3. Two implementations, one arithmetic, verified
 
-`W8A8Linear` computes in the integer domain: `acc = q_x @ q_w^T` is exact in fp32, as in an int32 accumulator.
+- **Brevitas 0.13.4** (pinned) produces the quantized model: calibration, scales, GPTQ / Qronos, and the
+  fake-quantized forward of QAT (`brevitas_quant.py`: `FakeQuantLinear`, a `brevitas.nn.QuantLinear` run in fp32).
+  - Its integer arithmetic is Google's: symmetric signed integers, `clamp(round(x / s), lo, hi) * s`.
+  - Its 8-bit activation range is -128..127 (non-narrow), as Google's.
+- **Google's executor** (transformers' `QuantizedLinear`) runs every quantized model: evaluation, the grafted VLM,
+  the W8A8 teacher.
+  - An export holds the integers and scales of Brevitas' quantizers, packed in Google's layout (`export_tensors`).
+  - Export checks recover the integers from `ints * scale == quant_weight` before packing.
+- **Exact fp32** (`exact.py`): every quantized model runs with autocast off, TF32 off (`fp32_precision = "ieee"`) and
+  SDPA's math kernel.
+  - bf16 or TF32 would change `x / s` before rounding, hence the integer codes. The model would no longer be the one
+    deployed.
+  - A quantized student keeps its tensors in fp32 under `.to(bf16)`. A cast only sets the dtype it hands its tokens
+    over in.
+  - The deployed precision of the non-quantized tensors is bf16. PTQ therefore rounds them to bf16 before quantizing
+    (`round_float_rest`), so calibration and GPTQ see the deployed model.
+- **Verified:**
+  - `tests/test_quant.py`: layer by layer, Brevitas' model and the executor loaded from the export give identical
+    outputs (max |diff| 0) for every format, weight scale and activation calibration, on CPU, also under bf16
+    autocast. Packing round-trips through transformers' own unpackers.
+  - Every PTQ export: `scripts/ptq.py` reloads it as evaluation does (`load_student`) and compares the whole model
+    with the Brevitas model on 32 calibration images (relative MSE < 1e-6, fraction of identical outputs reported in
+    `ptq.json`).
+  - On GPU, a different matmul kernel may round a value on a rounding boundary to the neighbouring level, hence a
+    tolerance there.
+  - The W8A8 teacher (section 8) is checked bit-identical to transformers' own load of Google's mobile checkpoint.
 
-## 3. The quantized teacher
+## 4. PTQ methods (`onboard_vlm/quant/ptq.py`; method = `<weights>-<activations>`)
 
-The quantized teacher (`teacher=gemma4_e2b_w8a8`) is Google's W8A8 vision tower itself, tensor for tensor
-(`load_google_w8a8`). It is followed by the **bf16** checkpoint's `embed_vision`. Every condition of the factorial is
-evaluated in the same VLM, the bf16 E2B with the student grafted in, so only the teacher's tower changes between
-teacher conditions. The targets are therefore in that VLM's input space.
+**Weights**, per output channel, symmetric:
 
-Two references are evaluated on the benchmarks next to the students (`scripts/raw_scores.py`):
+| `rtn` | absmax scale `max(abs(w)) / (2^(b-1) - 1)` (narrow range), round to nearest. No data. |
+|---|---|
+| `mse` | the scale minimising the weight MSE over 100 candidates (Brevitas `MSESymmetricScale`), round to nearest. No data. |
+| `gptq` | `mse` scales, then GPTQ (Frantar et al. 2023): column-wise rounding with second-order error feedback from the calibration inputs' Hessian. Act-order; layers in order, each seeing the already-quantized layers before it (quantized inputs); q / k / v and gate / up as parallel groups. |
+| `qronos` | `mse` scales, then Qronos (Zhang et al. 2025, Brevitas): like GPTQ, but also corrects the error the quantized upstream layers put into its inputs (float targets). The strongest published data-driven rounding in Brevitas. |
 
-- **`teacher W8A8 (Google)`**: the bf16 VLM with Google's W8A8 tower. This is the quantized teacher itself.
-- **`Google on-device (mobile)`**: Google's whole mobile model (W8A8 tower, its own `embed_vision`, quantized
-  language model, its own processor). It runs through lmms-eval's Gemma 4 code path (`onboard_gemma4
-  vision_quant=google_mobile`). This is what the W8A8 tower scores in the model Google built it for.
+**Activations** (formats `a8`), static per tensor, from the calibration images:
 
-**Loading Google's mobile model with transformers.** transformers 5.23–5.27 cannot load it as published:
-`QuantizedEmbedding` creates `embed_tokens_per_layer.embedding_scale` as `[262144, 1]`, while the checkpoint
-stores `[262144, 35]`, one scale per token and layer. Its dequantization already handles block-wise scales.
+| `clip` | Google's rule on the student's clip ranges, `max(abs(lo) / 128, hi / 127)`: exactly how Google's W8A8 scales were set (section 1). No data, except for the head's input, which has no clip range (`pct` there). |
+|---|---|
+| `pct` | the 99.999th percentile of `abs(x)` per image (Brevitas' default static calibration), averaged over the calibration images. |
+| `mse` | the scale minimising the quantization MSE of the activations, per image, averaged over the calibration images. |
+| `max` | the max of `abs(x)` per image, averaged over the calibration images (outlier-sensitive). |
 
-`load_google_mobile_vlm` therefore:
+- **Calibrated scales are capped at the clip scale.** A Gemma 4 clipped linear clamps its input and output to its
+  ranges, so a value beyond the clip range never occurs: a larger scale would only waste levels.
+- **Recommended**, to be confirmed by the PTQ study on val:
+  - **W8A8**: the activations dominate the error (section 8: Google's own W8A8 tower is far from bf16 because of
+    them), so compare `clip` (Google's) with `pct`. `rtn` weights are close to lossless at 8 bits.
+  - **W4A8**: `gptq` or `qronos` weights with `pct` activations. RTN at 4 bits loses accuracy in ViTs; GPTQ-type
+    rounding recovers most of it.
+  - **W2 / W2A8**: no PTQ is expected to hold at 2 bits. Run it as the floor and the starting point of QAT.
+  - The defaults of `--study ptq_select` (`rtn-clip, rtn-pct, mse-pct, gptq-pct, qronos-pct`) change one factor at a
+    time: activation rule (`rtn-clip` vs `rtn-pct`), weight scales (`rtn-pct` vs `mse-pct`: absmax vs MSE-optimal),
+    error-compensating rounding with the same MSE scales (`mse-pct` vs `gptq-pct`), and input-error correction
+    (`gptq-pct` vs `qronos-pct`). Weight-only formats take `rtn, mse, gptq, qronos`.
+
+## 5. Calibration and selection data
+
+- **Calibration images** (`calibration_manifest`) come from the corpus training split only, never val or test (which
+  select and report) and never benchmark images:
+  - drawn per training-mixture component in proportion to its weight (`config/data_module/general_vision.yaml`,
+    largest-remainder allocation);
+  - uniformly at random within a component, with a fixed seed;
+  - inside the student's input domain (aspect ratio <= 4);
+  - at the deployment budget, 280 tokens;
+  - `--calib_images 512` by default; GPTQ needs far fewer than the ~2,500 patches x 512 images give it;
+  - one unpadded image per forward pass, so padding never enters a statistic;
+  - the same images for every student, format and method;
+  - the split is the runs' own: `corpus_split` from their saved configurations (all runs of one call must agree), and
+    their mixture must be the one followed (`--data_config`). `scripts/ptq.py` refuses anything else, so no
+    calibration image is in a run's val or test split;
+  - the manifest (component, shard index, sample id, size, budget) and its sha256 are in every `ptq.json`.
+
+  A calibration set that matches the training distribution is the standard (GPTQ, Brevitas' examples). It matters
+  more for the activation ranges than for GPTQ. Sensitivity: `--calib-images 128` or `--calib-seed 1` (runs
+  `...-c128` / `...-cs1`).
+- **Selection** (`val_fidelity`): 256 images of the corpus val split, drawn the same way. They give E1's fidelity
+  metrics (`fid_lm_cos`, ...) against the source run's teacher, for the floating-point student (bf16) and every
+  quantized export, in `ptq.json`. A method is chosen per format on these, as training selects on val. Test and the
+  benchmarks are only reported.
+
+## 6. Exports, run names, files
+
+`scripts/ptq.py` writes `<run>-<format>ptq-<method>[-c<n>][-cs<seed>]_s<seed>`. The method is `<weights>-<activations>`,
+or `<weights>` alone for weight-only formats. Example: `lit_e2b_it_..._x1-none-w4a8ptq-gptq-pct_s0`.
+
+- `trajectories/<ptq run>/step_<n>/` is the PTQ of the source's last trajectory export (`--steps`), evaluated by
+  `trajectory_eval.py` like any run.
+- `students/<ptq run>/` is the PTQ of its final export, and marks the run done.
+
+Each export directory holds:
+
+- `student.safetensors`: Google's tensors;
+- `student_config.json`: `quant: <format>`;
+- `student_stats.json`: `deployed_bytes`, logical parameters;
+- `ptq.json`:
+  - the source and its sha256;
+  - the method and Brevitas' report (scales, calibration, GPTQ / Qronos groups);
+  - the calibration and val manifests;
+  - the export check;
+  - the val fidelity;
+  - versions of Brevitas / transformers / torch.
+
+## 7. QAT from a PTQ export (implemented; study to come)
+
+```
+student.quant=w4a8 student.quant_init=$ONBOARD_VLM_OUT/students/<run>-w4a8ptq-gptq-pct_s0 student.quant_weight_scale=fixed
+```
+
+- **Start.** The student is built as usual, then takes the export's weights (`init_qat`). At step 0 it computes
+  exactly what the export computes (tested).
+- **Training.** Brevitas fake quantization with straight-through rounding, in fp32 islands inside bf16-mixed
+  training.
+- **Scales.** The activation scales stay the export's. The weight scales are `fixed` (the export's) or `dynamic`
+  (absmax of the current weights, recomputed every step).
+- **Export.** It goes through the same path (`save_student` -> Google's layout).
+- **When to use it.** QAT is the route when PTQ falls short: W2, and probably W4A8 at small widths. Google's own
+  int4 / int2 releases are QAT.
+
+## 8. The quantized teacher and what Google's W8A8 tower does
+
+The quantized teacher (`teacher=gemma4_e2b_w8a8`) is Google's W8A8 vision tower itself, tensor for tensor:
+
+- `load_google_vision_tower` loads every `model.vision_tower.*` tensor of the mobile checkpoint, strictly, into
+  transformers' `QuantizedLinear`;
+- it runs in exact fp32;
+- it is followed by the **bf16** checkpoint's `embed_vision`.
+
+Every condition is evaluated in the same VLM (bf16 E2B with the student grafted in), so only the tower changes.
+`check_quant_teacher.py` checks, on corpus val images:
+
+- this tower is **bit-identical** to transformers' own load of Google's whole mobile model (`load_google_mobile_vlm`);
+- Google's scale rule reproduces the stored scales;
+- the int8 weights are the rounded bf16 ones.
+
+**Loading Google's mobile model with transformers.** transformers 5.23–5.27 cannot load it as published.
+`QuantizedEmbedding` creates `embed_tokens_per_layer.embedding_scale` as `[262144, 1]`, while the checkpoint stores
+`[262144, 35]` (block-wise, which its dequantization handles). `load_google_mobile_vlm` therefore:
 
 - loads with `ignore_mismatched_sizes`;
-- puts that one tensor back from the checkpoint;
-- fails on any other mismatched, missing or unexpected key.
-
-Loaded this way, the model describes photos correctly. It took about 2.5 minutes per answer on CPU.
-
-## 4. What the checkpoints show (real photos, 280 tokens)
-
-These numbers are measured.
-
-**Implementation: our teacher is transformers' implementation of Google's checkpoint, layer by layer.** On real
-photos:
-
-- each of the 112 W8A8 layers was given its own input from inside transformers' tower;
-- 2.0e-6 of 1.2e9 outputs differ from transformers' `QuantizedLinear`, by exactly one int8 level: a rounding tie,
-  fp32 sums in another order.
-
-End to end the two implementations do not agree to 1e-3, because of the next point.
+- puts that one tensor back;
+- fails on any other mismatch.
 
 **The W8A8 tower is far from the bf16 one, in its last layers.** Measured on 8 photos (2,116 soft tokens), LM-input
 space, bf16 `embed_vision`:
@@ -107,48 +225,37 @@ space, bf16 `embed_vision`:
 - **The distance comes from the static per-tensor activation quantization, mostly at the inputs.** The clip ranges
   are set for outlier channels: on one photo, 45% of layer 0's q / k / v inputs and 84% of layer 8's down-projection
   inputs round to 0.
-- **The mobile `embed_vision` does not compensate:** through it the W8A8 tower is equally far, LM cos 0.90 and
-  rel. MSE 0.20.
 - **The drift grows with depth** (synthetic images): cos 1.000 at layer 0, 0.995 at layer 8, 0.975 at 12, 0.918 at
   14, 0.763 at 15.
-- **This sensitivity also amplifies rounding ties:** the two implementations differ end to end by much more than
-  their 2e-6 one-level ties.
+- **The mobile `embed_vision` does not compensate:** through it the tower is equally far, LM cos 0.90.
+- **Consequences:**
+  - A student distilled from this teacher learns these errors.
+  - PTQ with Google's `clip` rule inherits the same problem, which is why `pct` / `mse` calibration and QAT are
+    compared.
+  - Weights are not the issue at 8 bits.
 
-What this means for the study:
-
-- the W8A8 teacher is a genuinely different, degraded teacher, not a near-copy of the bf16 one;
-- a student distilled from it learns these errors;
-- PTQ of a student with inherited clip ranges inherits the same problem; QAT can adapt to it.
-
-`check_quant_teacher.py` measures all of this on the corpus val split, per source.
-
-## 5. Conditions and run names
-
-| teacher | student | run | trained |
-|---|---|---|---|
-| fp | fp | `lit_e2b_it_..._x1-none_s<seed>` (the grid's) | yes |
-| fp | W8A8 QAT | `lit_e2b_it_..._x1-none-w8a8qat_s<seed>` | yes |
-| W8A8 | fp | `lit_e2b_it_w8a8_..._x1-none_s<seed>` | yes |
-| W8A8 | W8A8 QAT | `lit_e2b_it_w8a8_..._x1-none-w8a8qat_s<seed>` | yes |
-| fp | W8A8 PTQ | `lit_e2b_it_..._x1-none-w8a8ptq_s<seed>` | no (quantized) |
-| W8A8 | W8A8 PTQ | `lit_e2b_it_w8a8_..._x1-none-w8a8ptq_s<seed>` | no (quantized) |
-
-Sizes default to 16x768, 12x512, 8x384 and 4x256 (`--sizes`), with 3 seeds and teacher init. Step 0 is evaluated
-once, on the W8A8 student of the floating-point teacher (seed 0). The floating-point step 0 is the grid's, and
-`check_study.py` checks that step 0 is the same file for either teacher. Every run uses the
-grid's recipe except for the teacher and the student's precision. The launcher compares overrides before
-submitting, and `check_study.py` compares the saved configurations.
-
-## 6. Commands
+## 9. Commands
 
 ```bash
-bash scripts/slurm/submit_shrink_study.sh --account <project> --study quant --seeds 0,1,2 --evals lmms --lmms-steps first,last --first-seeds 0 --lmms-tasks six -- allow_missing_sources=true
+# 0. once, in the onboardvlm env (Daint): the pinned Brevitas
+pip install brevitas==0.13.4
+
+# 1. the teacher's precision: students of the fp and of Google's W8A8 teacher, the teacher check, Google's on-device model
+bash scripts/slurm/submit_shrink_study.sh --account <project> --study quant --seeds 0,1,2 --evals lmms --lmms-tasks six -- allow_missing_sources=true
 python scripts/check_study.py --study quant --sizes 16x768,12x512,8x384,4x256 --seeds 0,1,2
+
+# 2. PTQ selection: seed 0, every format x method, val fidelity only (no benchmarks)
+bash scripts/slurm/submit_shrink_study.sh --account <project> --study ptq_select --sizes 16x768,12x512,8x384,4x256 -- allow_missing_sources=true
+python scripts/check_study.py --study ptq_select --sizes 16x768,12x512,8x384,4x256 --seeds 0
+
+# 3. the chosen method per format, every seed, evaluated (one call per format if the methods differ)
+bash scripts/slurm/submit_shrink_study.sh --account <project> --study ptq --sizes 16x768,12x512,8x384,4x256 --formats w8a8 --methods rtn-pct --evals e1,lmms --lmms-tasks six -- allow_missing_sources=true
+python scripts/check_study.py --study ptq --sizes 16x768,12x512,8x384,4x256 --formats w8a8 --methods rtn-pct
 python scripts/raw_scores.py
+
+# one run by hand (GPU node)
+python scripts/ptq.py --runs lit_e2b_it_full280_mse_mx0.0_lr0.001_L8_D384_x1-none_s0 --formats w8a8,w4a8 --methods rtn-clip,gptq-pct
 ```
 
-The launcher also submits:
-
-- the teacher check (`checks/quant_teacher_e2b.json`);
-- the references (`trajectories/_teacher_e2b_w8a8`, `lmms_eval/control_full/gemma4_mobile_e2b`);
-- the PTQ job after its sources are trained.
+`--sizes grid` takes every size of `--depths` x `--widths`. PTQ jobs run one source run per GPU, four per node, after
+the source's training (`--ptq-time`, default 12 h; resumable: finished exports are skipped).

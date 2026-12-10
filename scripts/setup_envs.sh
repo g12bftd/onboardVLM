@@ -13,6 +13,7 @@
 #   3. create onboardvlm from the lock (+ this repository, editable), then onboardvlm-lmms = the same + lmms-eval
 #             (with its audio extra: its Gemma 4 model imports librosa), torch / torchvision / transformers / numpy
 #             held at the locked versions; an existing lmms env whose bridge import fails is repaired in place
+#             Brevitas is added to onboardvlm at pyproject.toml's pin when the lock lacks it (PTQ / QAT)
 #   4. check  both envs import what they need, with identical torch / transformers, and resolve to --envs-dir
 #
 # Scratch deletes files not accessed for 30 days (docs.cscs.ch/storage/filesystems): if an environment breaks after a
@@ -63,6 +64,9 @@ fi
 LMMS_CHECK='import lmms_eval, onboard_vlm.eval.lmms_eval_model
 from lmms_eval.evaluator import _enable_reentrant_filelocks
 _enable_reentrant_filelocks()'
+BREVITAS="$(sed -nE 's/^ *"(brevitas==[^"]+)".*/\1/p' "$ONBOARD_VLM_CODE/pyproject.toml" | head -1)"
+[ -n "$BREVITAS" ] || { echo "no brevitas pin in $ONBOARD_VLM_CODE/pyproject.toml" >&2; exit 1; }
+BREVITAS_CHECK="import sys, brevitas; sys.exit(brevitas.__version__ != '${BREVITAS#brevitas==}')"
 ready() { [ -x "$ENVS_DIR/$1/bin/python" ] && "$ENVS_DIR/$1/bin/python" -c 'import onboard_vlm' 2>/dev/null; }
 create() {  # create <name>: conda packages from the explicit spec, pip packages at the locked versions, this repo
   local p="$ENVS_DIR/$1"
@@ -85,6 +89,14 @@ for name in $ONLY; do
     "$ENVS_DIR/$name/bin/python" -m pip install "${PIP_INDEX[@]}" "lmms-eval[audio]==$LMMS_VERSION" "filelock>=3.16,<4.3" -c "$pins"
     rm -f "$pins"
   fi
+  # Brevitas (PTQ / QAT, onboard_vlm/quant) at pyproject.toml's pin: a lock written before it was added lacks it
+  if [ "$name" = onboardvlm ] && ! "$ENVS_DIR/$name/bin/python" -c "$BREVITAS_CHECK" 2>/dev/null; then
+    pins="$(mktemp)"
+    grep -iE '^(torch|torchvision|transformers|numpy)==' "$PIP_LOCK" > "$pins" || true
+    echo "[setup_envs] $BREVITAS into $name, holding: $(tr '\n' ' ' < "$pins")"
+    "$ENVS_DIR/$name/bin/python" -m pip install "${PIP_INDEX[@]}" "$BREVITAS" -c "$pins"
+    rm -f "$pins"
+  fi
 done
 
 # ---- 4. check -----------------------------------------------------------------------------------------------------
@@ -101,6 +113,13 @@ for name in $ONLY; do
     echo "  !! $name: cannot import torch / transformers / onboard_vlm: $v"; fail=1
   fi
 done
+if [[ " $ONLY " == *" onboardvlm "* ]] && [ -n "${V[onboardvlm]:-}" ]; then
+  if "$CONDA" run -n onboardvlm python -c "$BREVITAS_CHECK" >/dev/null 2>&1; then
+    echo "  onboardvlm: $BREVITAS (PTQ / QAT)"
+  else
+    echo "  !! onboardvlm lacks $BREVITAS (PTQ / QAT, docs/quantization.md)"; fail=1
+  fi
+fi
 if [[ " $ONLY " == *" onboardvlm-lmms "* ]] && [ -n "${V[onboardvlm-lmms]:-}" ]; then
   # the import the general suite makes: lmms-eval's Gemma 4 model subclassed by our bridge
   if out="$("$CONDA" run -n onboardvlm-lmms python -c "$LMMS_CHECK" 2>&1)"; then

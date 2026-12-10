@@ -1,8 +1,13 @@
 """Student checkpoint export / import: ``<dir>/student.safetensors`` + ``<dir>/student_config.json``.
 
-``student_stats.json``: parameters, GMACs per 280-token frame and the bytes of the deployed weights (``weight_bytes``:
-bf16, and Google's W8A8 format for Gemma 4-architecture students). A W8A8 student also gets
-``student_w8a8.safetensors``, its weights as deployed (int8 linears with their scales, bf16 rest).
+A floating-point student is stored as trained. A quantized ``gemma4_shrink`` student (config ``quant: <format>``,
+from PTQ or QAT) is stored in Google's layout (``onboard_vlm/quant/formats.py``: packed integer weights, fp32 scales,
+bf16 rest): exactly the deployed tensors, and loaded into Google's executor (transformers' ``QuantizedLinear``, exact
+fp32) by :func:`load_student`.
+
+``student_stats.json``: parameters (of the architecture: a quantized linear counts ``in x out``), GMACs per 280-token
+frame and the exact bytes of the deployed weights (``weight_bytes``: bf16, and every ``a8`` format for Gemma 4-architecture
+students; weight-only formats store the same tensors with zero activation scales, hence the same bytes).
 """
 
 from __future__ import annotations
@@ -17,25 +22,42 @@ from torch import nn
 
 from onboard_vlm.registry import build_student
 
+QAT_KEYS = ("quant_exec", "quant_init", "quant_weight_scale", "load_teacher_weights")  # never part of an export's config
+
 
 def save_student(directory: str, student: nn.Module, config: dict[str, Any]) -> None:
     """``config`` is the registry config used to build the student (``{"name": ..., **kwargs}``)."""
+    from onboard_vlm.quant.formats import FORMATS, logical_parameters, weight_bytes
+    from onboard_vlm.quant.google import executor_tensors
+
     os.makedirs(directory, exist_ok=True)
-    # clone: weight-multiplexed students hold one tensor under several names (safetensors refuses shared memory);
-    # loading writes each copy into the same shared parameter
-    state = {k: v.detach().cpu().clone().contiguous() for k, v in student.state_dict().items()}
+    fake = any(type(m).__name__ == "FakeQuantLinear" for m in student.modules())  # Brevitas (imported only then)
+    executor = any(type(m).__name__ == "QuantizedLinear" for m in student.modules())
+    quant = config.get("quant", "none")
+    if (fake or executor) != (quant != "none"):
+        raise ValueError(f"config quant={quant!r} but the student is {'quantized' if fake or executor else 'floating point'}")
+    if fake:  # QAT / PTQ in Brevitas: the deployed tensors
+        from onboard_vlm.quant.brevitas_quant import export_tensors
+
+        state = export_tensors(student)
+    elif executor:  # an export loaded into Google's executor: as it was loaded
+        state = executor_tensors(student)
+    else:
+        # clone: weight-multiplexed students hold one tensor under several names (safetensors refuses shared memory);
+        # loading writes each copy into the same shared parameter
+        state = {k: v.detach().cpu().clone().contiguous() for k, v in student.state_dict().items()}
     save_file(state, os.path.join(directory, "student.safetensors"))
+    if quant != "none":
+        config = {k: v for k, v in config.items() if k not in QAT_KEYS}
     with open(os.path.join(directory, "student_config.json"), "w") as f:
         json.dump(config, f, indent=2)
-    unique = sum(p.numel() for p in student.parameters())  # shared weights counted once
-    stats: dict[str, Any] = {"parameters": unique, "parameters_with_repeats": sum(p.numel() for _, p in student.named_parameters(remove_duplicate=False))}
-    try:  # exact bytes of the deployed weights: bf16, and Google's W8A8 format (onboard_vlm/quant.py)
-        from onboard_vlm.quant import deploy_tensors, is_quantized, w8a8_weight_bytes
-
-        stats["weight_bytes"] = {"bf16": unique * 2, "w8a8": w8a8_weight_bytes(student)}
-        if is_quantized(student):
-            stats["quant"] = "w8a8"
-            save_file(deploy_tensors(student), os.path.join(directory, "student_w8a8.safetensors"))
+    n = logical_parameters(student)
+    stats: dict[str, Any] = {"parameters": n, "parameters_with_repeats": sum(p.numel() for _, p in student.named_parameters(remove_duplicate=False))}
+    if quant != "none":
+        stats["quant"] = quant
+        stats["deployed_bytes"] = sum(t.numel() * t.element_size() for t in state.values())
+    try:  # exact bytes of the deployed weights: bf16, and Google's formats (onboard_vlm/quant/formats.py)
+        stats["weight_bytes"] = {"bf16": n * 2, **{f: weight_bytes(student, f) for f in FORMATS if f.endswith("a8")}}
     except Exception as e:  # never fail an export over a statistic
         stats["weight_bytes_error"] = repr(e)[:200]
     try:  # compute per image, for accuracy-vs-cost plots (a 4:3 frame at 280 tokens, Gemma 4's default budget)
@@ -58,10 +80,12 @@ def load_student(directory: str, map_location: str | torch.device = "cpu", **ove
         config["load_weights"] = False  # weights come from the checkpoint (no teacher download)
     if config.get("name") == "gemma4_shrink":
         config["load_teacher_weights"] = False
+        if config.get("quant", "none") != "none":
+            config["quant_exec"] = "google"  # every quantized export runs in Google's executor
     student = build_student(config)
-    student.load_state_dict(load_file(os.path.join(directory, "student.safetensors"), device=str(map_location)))
-    from onboard_vlm.quant import check_scales, is_quantized
+    student.load_state_dict(load_file(os.path.join(directory, "student.safetensors"), device=str(map_location)), strict=True)
+    if config.get("quant", "none") != "none":
+        from onboard_vlm.quant.google import check_executor
 
-    if is_quantized(student):
-        check_scales(student)  # every scale came from the checkpoint
+        check_executor(student)
     return student, config

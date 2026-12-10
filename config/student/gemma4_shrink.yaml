@@ -9,7 +9,11 @@ layer_selection: uniform       # uniform (evenly spaced, DistilBERT) | first | l
 width_selection: uniform       # uniform | first (weight selection, Xu et al. ICLR 2024; whole heads / MLP units)
 share_every: 1                 # weight multiplexing (MiniViT, Zhang et al. CVPR 2022): k consecutive layers share attention + MLP
 share_transform: linear        # per-layer transform of shared layers: linear | dwconv (3x3 depthwise on the patch grid) | none
-quant: none                    # none | w8a8: Google's W8A8 format in the encoder's linears, trained with QAT (onboard_vlm/quant.py)
+quant: none                    # none | w8a8 | w4a8 | w2a8 | w8 | w4 | w2: Google's quantized format (docs/quantization.md); training a
+                               # quantized student is QAT (Brevitas fake quantization) from a PTQ export of scripts/ptq.py:
+quant_init: null               #   that export's directory (students/<run>-<fmt>ptq-<method>; its format must be `quant`)
+quant_weight_scale: fixed      #   fixed (the export's per-channel weight scales) | dynamic (absmax of the current weights)
+quant_exec: fake               #   fake (QAT) | google (an export loaded into Google's executor: set by load_student)
 init_seed: ${init_seed}
 out_dim: ${deploy_vision_dim}
 model_id: ${oc.select:teacher.model_id,google/gemma-4-E2B-it}   # the teacher's config (and weights) are the starting point

@@ -202,42 +202,109 @@ def test_pack_job_resumes_and_skips_runs(tmp_path):
     assert (out / "locks" / "stale").read_text().strip() == "42" and (out / "locks" / "held").read_text().strip() == "555"
 
 
-def test_quant_study_is_the_cartesian_product_plus_ptq(tmp_path):
+def test_quant_study_is_teacher_precision_only(tmp_path):
+    """--study quant: the same student from Google's bf16 and W8A8 teachers (no quantized students: --study ptq)."""
     r = _launch(tmp_path, "--study", "quant", "--sizes", "8x384", "--list")
     assert r.returncode == 0, r.stderr
     got = dict(ln.split("|", 1) for ln in r.stdout.splitlines())
     Q = P.replace("_e2b_it_", "_e2b_it_w8a8_")
-    assert list(got) == [f"{P}L8_D384_x1-none", f"{P}L8_D384_x1-none-w8a8qat", f"{Q}L8_D384_x1-none", f"{Q}L8_D384_x1-none-w8a8qat",
-                         f"{P}L8_D384_x1-none-w8a8ptq", f"{Q}L8_D384_x1-none-w8a8ptq"]
+    assert list(got) == [f"{P}L8_D384_x1-none", f"{Q}L8_D384_x1-none"]
     assert got[f"{P}L8_D384_x1-none"] == " ".join(SEED0[:-2])  # the grid's own run
-    assert got[f"{P}L8_D384_x1-none-w8a8qat"].endswith(f"student.quant=w8a8 experiment_name={P}L8_D384_x1-none-w8a8qat")
-    assert "teacher=gemma4_e2b_w8a8 " in got[f"{Q}L8_D384_x1-none"] and "experiment_name" not in got[f"{Q}L8_D384_x1-none"]
-    assert got[f"{Q}L8_D384_x1-none-w8a8ptq"] == f"ptq:{Q}L8_D384_x1-none teacher=gemma4_e2b_w8a8"
-    assert _launch(tmp_path, "--study", "grid", "--init", "random", "--quant", "w8a8", "--list").returncode == 2
-    assert _launch(tmp_path, "--study", "quant", "--quant", "w8a8", "--list").returncode == 2
+    assert got[f"{Q}L8_D384_x1-none"] == " ".join(SEED0[:-2]).replace("teacher=gemma4_e2b ", "teacher=gemma4_e2b_w8a8 ")
+    for bad in (["--study", "quant", "--quant", "w8a8"], ["--study", "grid", "--init", "random", "--quant", "w8a8"]):
+        assert _launch(tmp_path, *bad, "--list").returncode == 2  # --quant (QAT runs) is gone
 
 
-def test_quant_study_jobs(tmp_path):
-    """PTQ waits for its sources' training; QAT runs are held to the floating-point seed-0 recipe; step 0 is evaluated
-    once (the W8A8 student of the floating-point teacher); the W8A8 teacher gets its own reference."""
-    _seed0_run(tmp_path)
-    bin_, log = _fake_slurm(tmp_path)
-    args = ["--account", "x", "--study", "quant", "--sizes", "8x384", "--seeds", "0,1", "--evals", "lmms", "--lmms-steps", "first,last",
-            "--lmms-tasks", "six", "--first-seeds", "0"]
-    r = _launch(tmp_path, *args, bin_=bin_)
-    assert r.returncode == 3 and "RECIPE   " + P + "L8_D384_x1-none-w8a8qat_s0 differs from " + P + "L8_D384_x1-none_s0: allow_missing_sources" in r.stderr
-    r = _launch(tmp_path, *args, "--", "allow_missing_sources=true", bin_=bin_)
-    assert r.returncode == 0 and "RECIPE" not in r.stderr, r.stderr
+def test_ptq_study_runs(tmp_path):
+    """ptq_select: every format x default method (weight-only formats take the weight part); ptq: the given ones; the
+    calibration set is in the name when it is not the default."""
+    r = _launch(tmp_path, "--study", "ptq_select", "--sizes", "8x384", "--list")
+    assert r.returncode == 0, r.stderr
+    got = dict(ln.split("|", 1) for ln in r.stdout.splitlines())
+    src = f"{P}L8_D384_x1-none"
+    a8 = [f"{f}ptq-{m}" for f in ("w8a8", "w4a8", "w2a8") for m in ("rtn-clip", "rtn-pct", "mse-pct", "gptq-pct", "qronos-pct")]
+    wo = [f"{f}ptq-{m}" for f in ("w8", "w4", "w2") for m in ("rtn", "mse", "gptq", "qronos")]
+    assert list(got) == [src] + [f"{src}-{t}" for t in a8 + wo]
+    assert got[f"{src}-w4a8ptq-gptq-pct"] == f"ptq:{src} teacher=gemma4_e2b fmt=w4a8 method=gptq-pct"
+    assert got[f"{src}-w2ptq-qronos"] == f"ptq:{src} teacher=gemma4_e2b fmt=w2 method=qronos"
+    r = _launch(tmp_path, "--study", "ptq", "--sizes", "8x384,4x256", "--formats", "w4a8,w4", "--methods", "gptq-pct,gptq-clip",
+                "--calib-images", "128", "--calib-seed", "1", "--list")
+    assert r.returncode == 0, r.stderr
+    names = [ln.split("|")[0] for ln in r.stdout.splitlines()]
+    assert [n for n in names if "ptq-" in n] == [f"{P}L{L}_D{D}_x1-none-{t}-c128-cs1" for L, D in ((8, 384), (4, 256))
+                                                for t in ("w4a8ptq-gptq-pct", "w4a8ptq-gptq-clip", "w4ptq-gptq")]
+    for bad in (["--study", "ptq"], ["--study", "ptq", "--formats", "w4"], ["--study", "ptq", "--formats", "w3", "--methods", "rtn"],
+                ["--study", "ptq", "--formats", "w4a8", "--methods", "gptq"]):
+        r = _launch(tmp_path, *bad, "--sizes", "8x384", "--list")
+        assert r.returncode == 2, (bad, r.stdout, r.stderr)
+
+
+def _jobs(log):
     jobs, attempts = {}, {}  # job name -> its first attempt; name -> every attempt's id
     for j in (ln.split(" ", 3) for ln in log.read_text().splitlines()):
         jobs.setdefault(j[1], j)
         attempts.setdefault(j[1], []).append(int(j[0]))
-    ptq = [j for n, j in jobs.items() if n.startswith("ovlm-ptq-quant")]
-    packs = {i for n, ids in attempts.items() if n.startswith("ovlm-pack-quant") for i in ids}
-    assert len(ptq) == 1 and ptq[0][2].startswith("afterany:") and set(map(int, ptq[0][2][9:].split(":"))) == packs
-    assert f"--runs {P}L8_D384_x1-none_s0 {P}L8_D384_x1-none_s1" in ptq[0][3] and "--steps last" in ptq[0][3]
-    assert "teacher=gemma4_e2b_w8a8" not in jobs["ovlm-eval-teacher-e2b_w8a8"][3] and "--teacher_config gemma4_e2b_w8a8" in jobs["ovlm-eval-teacher-e2b_w8a8"][3]
+    return jobs, attempts
+
+
+def test_quant_study_jobs(tmp_path):
+    """Both teachers' references, the W8A8 teacher's check, Google's whole on-device model, and the students of either
+    teacher evaluated in the one VLM (bf16 E2B), held to the floating-point seed-0 recipe."""
+    _seed0_run(tmp_path)
+    bin_, log = _fake_slurm(tmp_path)
+    args = ["--account", "x", "--study", "quant", "--sizes", "8x384", "--seeds", "0,1", "--evals", "lmms", "--lmms-tasks", "six"]
+    r = _launch(tmp_path, *args, bin_=bin_)
+    Q = P.replace("_e2b_it_", "_e2b_it_w8a8_")
+    assert r.returncode == 3 and f"RECIPE   {Q}L8_D384_x1-none_s0 differs from {P}L8_D384_x1-none_s0: allow_missing_sources" in r.stderr
+    r = _launch(tmp_path, *args, "--", "allow_missing_sources=true", bin_=bin_)
+    assert r.returncode == 0 and "RECIPE" not in r.stderr, r.stderr
+    jobs, _ = _jobs(log)
+    assert "--teacher_config gemma4_e2b_w8a8" in jobs["ovlm-eval-teacher-e2b_w8a8"][3]
+    assert "scripts/check_quant_teacher.py --model_id google/gemma-4-E2B-it --out " in jobs["ovlm-check-quant-e2b"][3]
+    assert "vision_quant=google_mobile" in jobs["ovlm-control-mobile-e2b"][3]
+    assert not any(n.startswith("ovlm-ptq") for n in jobs)
     evals = [j[3] for n, j in jobs.items() if n.startswith("ovlm-eval-quant")]
-    first = [e for e in evals if "--lmms_steps first,last" in e]
-    assert len(first) == 1 and f"{P}L8_D384_x1-none-w8a8qat_s0 " in first[0] + " " and "_it_w8a8_" not in first[0]
+    assert any(f"{Q}L8_D384_x1-none_s0" in e and "--teacher_config gemma4_e2b_w8a8" in e for e in evals)
     assert not any("eval_vlm" in e or "--vlm_id" in e for e in evals)  # one VLM: no cross-VLM evaluations between teacher precisions
+    (tmp_path / "out" / "checks").mkdir(parents=True)
+    (tmp_path / "out" / "checks" / "quant_teacher_e2b.json").write_text('{"version": 1}')  # an earlier check is redone
+    log.unlink()
+    _launch(tmp_path, *args, "--", "allow_missing_sources=true", bin_=bin_)
+    assert "ovlm-check-quant-e2b" in _jobs(log)[0]
+    (tmp_path / "out" / "checks" / "quant_teacher_e2b.json").write_text('{"version": 2}')
+    log.unlink()
+    _launch(tmp_path, *args, "--", "allow_missing_sources=true", bin_=bin_)
+    assert "ovlm-check-quant-e2b" not in _jobs(log)[0]
+
+
+def test_ptq_study_jobs(tmp_path):
+    """One PTQ process (GPU) per source run, after its training (afterany: a finished source is quantized even if a
+    sibling failed; scripts/ptq.py refuses untrained ones); ptq_select is never evaluated, ptq is, after the PTQ job."""
+    _seed0_run(tmp_path)
+    bin_, log = _fake_slurm(tmp_path)
+    base = ["--account", "x", "--sizes", "8x384", "--seeds", "0,1", "--evals", "lmms", "--lmms-tasks", "six", "--", "allow_missing_sources=true"]
+    r = _launch(tmp_path, "--study", "ptq_select", *base, bin_=bin_)
+    assert r.returncode == 0, r.stderr
+    jobs, attempts = _jobs(log)
+    packs = {i for n, ids in attempts.items() if n.startswith("ovlm-pack-ptq_select") for i in ids}
+    ptq = [j for n, j in jobs.items() if n.startswith("ovlm-ptq-ptq_select")]
+    assert len(ptq) == 1 and ptq[0][2].startswith("afterany:") and set(map(int, ptq[0][2][9:].split(":"))) == packs
+    assert not any(n.startswith("ovlm-eval") for n in jobs)  # selection uses ptq.json's val fidelity only
+    spec = (tmp_path / "logs" / "packs" / f"{ptq[0][1]}.txt").read_text().splitlines()
+    assert [ln.split()[0] for ln in spec] == [f"ptq-{P}L8_D384_x1-none_s{s}" for s in (0, 1)]
+    assert all(" scripts/ptq.py --runs " in ln and " --calib_images 512 --calib_seed 0" in ln for ln in spec)
+    assert "--plan w8a8:rtn-clip,w8a8:rtn-pct,w8a8:mse-pct,w8a8:gptq-pct,w8a8:qronos-pct,w4a8:rtn-clip," in spec[0] and spec[0].endswith(
+        "w2:rtn,w2:mse,w2:gptq,w2:qronos --calib_images 512 --calib_seed 0")
+    runs = (tmp_path / "logs" / "packs" / f"{ptq[0][1]}.runs").read_text().split()
+    assert len(runs) == 2 * 27 and f"{P}L8_D384_x1-none-w4a8ptq-gptq-pct_s1" in runs
+    log.unlink()
+    r = _launch(tmp_path, "--study", "ptq", "--formats", "w4a8", "--methods", "gptq-pct", "--calib-images", "128", *base, bin_=bin_)
+    assert r.returncode == 0, r.stderr
+    jobs, attempts = _jobs(log)
+    ptq = [j for n, j in jobs.items() if n.startswith("ovlm-ptq-ptq")]
+    assert len(ptq) == 1
+    spec = (tmp_path / "logs" / "packs" / f"{ptq[0][1]}.txt").read_text()
+    assert "--plan w4a8:gptq-pct --calib_images 128 --calib_seed 0" in spec
+    ev = [j for n, j in jobs.items() if n.startswith("ovlm-eval-ptq") and "ptq-gptq-pct-c128" in j[3]]
+    assert len(ev) == 1 and ev[0][2] == "afterany:" + ":".join(map(str, attempts[ptq[0][1]]))
+    assert all(f"{P}L8_D384_x1-none-w4a8ptq-gptq-pct-c128_s{s}" in ev[0][3] for s in (0, 1)) and "--teacher_config gemma4_e2b " in ev[0][3]

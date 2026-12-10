@@ -123,3 +123,34 @@ def test_real_gemma4_configs_load_with_sdpa_except_audio():
         m = Gemma4ForConditionalGeneration._from_config(cfg, attn_implementation=impl)
     assert m.config.vision_config._attn_implementation == "sdpa" and m.config.audio_config._attn_implementation == "eager"
     assert attn_for_config(tiny_gemma4_config(), "sdpa") == "sdpa" and isinstance(cfg, Gemma4Config)
+
+
+@pytest.mark.parametrize("family", ["gemma4_vit", "compact_vit", "multiplexed_vit"])
+def test_bf16_casts_keep_rope_tables_fp32(tiny_cfg, tmp_path, family):
+    """Grafting a student into the bf16 VLM (student.to(bfloat16)) keeps its RoPE frequency tables exact fp32, as
+    transformers' from_pretrained(dtype=bfloat16) leaves Google's own tower and as the student was trained (fp32
+    parameters under bf16 autocast): rounding them to bf16 would move every rotary angle (onboard_vlm/utils/rope.py)."""
+    from onboard_vlm.teachers.gemma4 import Gemma4Teacher
+    from onboard_vlm.utils.rope import ROPE_BUFFERS
+
+    def tables(m):
+        return {n: b.clone() for n, b in m.named_buffers() if n.rsplit(".", 1)[-1] in ROPE_BUFFERS}
+
+    fp = Gemma4ForConditionalGeneration(tiny_cfg)
+    want = tables(fp.model.vision_tower)
+    fp.save_pretrained(tmp_path / "vlm")
+    hf = Gemma4ForConditionalGeneration.from_pretrained(tmp_path / "vlm", dtype=torch.bfloat16)  # what the teacher and evaluation load
+    assert next(hf.model.vision_tower.parameters()).dtype == torch.bfloat16
+    got = tables(hf.model.vision_tower)
+    assert got and all(got[n].dtype == torch.float32 and torch.equal(got[n], want[n]) for n in want)
+    teacher = Gemma4Teacher(config=tiny_cfg, load="vision", dtype="bfloat16")  # the tiny teacher as from_pretrained builds it
+    assert {n: t.dtype for n, t in tables(teacher.vision_tower).items()} == {n: torch.float32 for n in want}
+    assert all(torch.equal(t, want[n]) for n, t in tables(teacher.vision_tower).items())
+    student = build_student(FAMILIES[family]).eval()
+    ref = tables(student)
+    assert ref and all(t.dtype == torch.float32 for t in ref.values())
+    b = student.to(torch.bfloat16)
+    assert next(b.parameters()).dtype == torch.bfloat16
+    assert all(t.dtype == torch.float32 and torch.equal(t, ref[n]) for n, t in tables(b).items())
+    g = GraftedVLM(Gemma4ForConditionalGeneration(tiny_cfg).to(torch.bfloat16).eval(), b)
+    assert all(t.dtype == torch.float32 for t in tables(g.student_tower).values())
