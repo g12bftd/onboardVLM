@@ -32,9 +32,9 @@
 | ptq``; scripts/ptq.py) of the floating-point students at ``--sizes`` (or ``grid``), for ``--formats`` x ``--methods``
 (weight-only formats take the weight part) and the calibration set of ``--calib-images`` / ``--calib-seed``:
 
-* source      every PTQ run was made from its source run's exports as they are now (sha256 in ptq.json): its final
-              export (the best-val checkpoint, on which a method is chosen) and, ``--study ptq``, its last trajectory
-              export (the end of training, which the benchmarks evaluate; ``ptq_select`` quantizes the final export alone);
+* source      every PTQ run was made from its source run's end-of-training export (the last trajectory export, which
+              the benchmarks evaluate) as it is now (sha256 in ptq.json), and its students/ export (on whose val
+              fidelity a method is chosen) is the same quantized model as its last trajectory export;
 * export      every export reloads as evaluation loads it (Google's executor) and computes what the Brevitas model it was
               written from computes (ptq.json's export check), with the format and method of its name;
 * calibration every PTQ run of a calibration set used the same images (manifest sha256), drawn from the training split;
@@ -436,10 +436,9 @@ def ptq_checks(a, out: str, tasks: list[str], seeds: list[int]) -> None:
                 if not os.path.isfile(os.path.join(final, "student.safetensors")):
                     todo.append(f"{r}: not quantized")
                     continue
-                pairs = [(final, os.path.join(out, "students", source))]  # the best-val export: the selection's
-                if a.study == "ptq" or steps(r):  # the last trajectory export: the benchmarks' (ptq_select quantizes the final alone)
-                    pairs.insert(0, ((steps(r)[-1:] or [None])[0], (steps(source)[-1:] or [None])[0]))
-                for d, sd in pairs:
+                end = (steps(source)[-1:] or [None])[0]  # the source's end of training: what is quantized and evaluated
+                end_q = (steps(r)[-1:] or [None])[0]  # its quantization; students/<r> is a copy of it
+                for d, sd in ((end_q, end), (final, end)) if end_q else ((None, end),):
                     if d is None or sd is None:
                         report("FAIL", "source", f"{r}: no trajectory export of the PTQ run or of its source {source}")
                         continue
@@ -450,8 +449,10 @@ def ptq_checks(a, out: str, tasks: list[str], seeds: list[int]) -> None:
                         continue
                     cur = os.path.join(sd, "student.safetensors")
                     ok = os.path.isfile(cur) and info["source"] == os.path.abspath(sd) and sha256(cur) == info["source_sha256"]
-                    report("PASS" if ok else "FAIL", "source", f"{os.path.relpath(d, out)}: " + ("quantized from " if ok else "NOT from ")
-                           + f"{os.path.relpath(sd, out)} as it is now" + ("" if ok else f" (ptq.json: {info['source']})"))
+                    copy = d != final or (end_q is not None and sha256(os.path.join(d, "student.safetensors")) == sha256(os.path.join(end_q, "student.safetensors")))
+                    report("PASS" if ok and copy else "FAIL", "source", f"{os.path.relpath(d, out)}: " + ("quantized from " if ok else "NOT from ")
+                           + f"{os.path.relpath(sd, out)} (the end of training) as it is now" + ("" if ok else f" (ptq.json: {info['source']})")
+                           + ("" if d != final else ("; the same model as " if copy else "; NOT the same model as ") + os.path.relpath(end_q, out)))
                     c = info.get("export_check", {})
                     okx = bool(c.get("ok")) and (info.get("format"), info.get("method")) == (fmt, method)
                     report("PASS" if okx else "FAIL", "export", f"{os.path.relpath(d, out)}: {info.get('format')} {info.get('method')}, executor vs Brevitas "

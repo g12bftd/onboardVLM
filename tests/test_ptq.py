@@ -99,7 +99,8 @@ def _hydra(out, run, split=SPLIT, mixture=MIX):
 
 
 def _source_run(out, run):
-    """A trained floating-point run: two trajectory exports (step 10 = the final export) and its configuration."""
+    """A trained floating-point run: two trajectory exports (step 10 = the end of training), its best-val checkpoint
+    (students/<run>: other weights, never quantized) and its configuration."""
     from onboard_vlm.registry import build_student
     from onboard_vlm.students.io import save_student
     from onboard_vlm.teachers import gemma4
@@ -120,9 +121,13 @@ def _source_run(out, run):
     with torch.no_grad():
         for p in s.parameters():
             p.mul_(1.02)  # "trained"
-    for d in (out / "trajectories" / run / "step_00000010", out / "students" / run):
-        save_student(str(d), s, STUDENT)
-        json.dump({"step": 10}, open(d / "trajectory.json", "w"))
+    d = out / "trajectories" / run / "step_00000010"
+    save_student(str(d), s, STUDENT)
+    json.dump({"step": 10}, open(d / "trajectory.json", "w"))
+    with torch.no_grad():
+        for p in s.parameters():
+            p.mul_(0.99)  # the best validation was earlier than the end of training
+    save_student(str(out / "students" / run), s, STUDENT)
     _hydra(out, run)
 
 
@@ -143,21 +148,22 @@ def ptq_root(corpus, tmp_path_factory):
 
 
 def test_ptq_script_exports(ptq_root, corpus):
-    """Four PTQ runs (w8a8 x rtn-clip / gptq-pct, w4 x rtn / gptq): last trajectory export + final export each, with
-    provenance; reproducible from ptq.json; finished outputs are skipped and PTQ runs are never sources; a final export
-    with the last trajectory export's weights gets its quantized model (copied)."""
+    """Four PTQ runs (w8a8 x rtn-clip / gptq-pct, w4 x rtn / gptq): each quantizes the end-of-training export (the last
+    trajectory export, what the benchmarks evaluate), not the best-val checkpoint, with provenance, and students/<ptq run>
+    is a copy of it; reproducible from ptq.json; finished outputs are skipped and PTQ runs are never sources."""
     from onboard_vlm.students.io import load_student
 
     out, stdout = ptq_root
     c, dc = corpus
     assert sorted(os.listdir(out / "students")) == sorted([RUN, *TARGETS])
-    src = out / "students" / RUN
+    src = out / "trajectories" / RUN / "step_00000010"  # the end of training
     for t, (fmt, method) in zip(TARGETS, PLAN):
         assert os.listdir(out / "trajectories" / t) == ["step_00000010"]  # --steps last
-        for d, sd in ((out / "trajectories" / t / "step_00000010", out / "trajectories" / RUN / "step_00000010"), (out / "students" / t, src)):
+        assert (out / "students" / t / "student.safetensors").read_bytes() == (out / "trajectories" / t / "step_00000010" / "student.safetensors").read_bytes()
+        for d, sd in ((out / "trajectories" / t / "step_00000010", src), (out / "students" / t, src)):
             info = json.load(open(d / "ptq.json"))
             assert info["source"] == str(sd) and (info["format"], info["method"]) == (fmt, method) and json.load(open(d / "trajectory.json")) == {"step": 10}
-            # the final export has the last trajectory export's weights: its quantized model, copied (not recomputed)
+            # students/<ptq run>: the quantized end of training, copied (not recomputed)
             traj = out / "trajectories" / t / "step_00000010"
             assert info.get("same_weights_as") == (str(traj) if d != traj else None)
             import hashlib
@@ -174,7 +180,7 @@ def test_ptq_script_exports(ptq_root, corpus):
             assert info["versions"]["brevitas"] == "0.13.4" and info["used_calibration_images"] == ((fmt, method) != ("w4", "rtn"))
             m, cfg = load_student(str(d))
             assert cfg["quant"] == fmt and "load_teacher_weights" not in json.load(open(d / "student_config.json"))
-    assert "w8a8ptq-rtn-clip-c6-w8a8" not in stdout and stdout.count("source: copied)") == 4
+    assert "w8a8ptq-rtn-clip-c6-w8a8" not in stdout and stdout.count("(the end of training: copied)") == 4 and "source: copied" not in stdout
     order = [ln.split("[ptq] ", 1)[1].split(":")[0] for ln in stdout.splitlines() if ln.startswith("[ptq] ") and "trajectory export(s) + final" in ln]
     assert order == [TARGETS[i] for i in sorted(range(len(PLAN)), key=lambda i: ("rtn", "mse", "gptq", "qronos").index(PLAN[i][1].split("-")[0]))]
     # reproducible: the same source, method and manifest give the same export
@@ -194,10 +200,10 @@ def test_ptq_script_exports(ptq_root, corpus):
     assert r.stdout.count("(2 already done)") == 4 and "1 run(s)" in r.stdout and " -> " not in r.stdout
 
 
-def test_ptq_final_export_alone(ptq_root, corpus, tmp_path):
-    """--steps none (--study ptq_select): the final export (the best-val checkpoint) alone; check_study.py --study
-    ptq_select accepts it, --study ptq needs the last trajectory export too (the benchmarks'), which a later call adds by
-    copy when the weights are the final export's; a wrong --steps is refused."""
+def test_ptq_steps_and_the_final_copy(ptq_root, corpus, tmp_path):
+    """--steps first: the first and the last trajectory exports; students/<ptq run> is remade whenever it is not the copy
+    of the quantized end of training (made from another export, or other weights), which check_study.py reports; a wrong
+    --steps, and a trained run without trajectory exports, are refused."""
     src_out, _ = ptq_root
     c, dc = corpus
     out = tmp_path / "out"
@@ -205,24 +211,36 @@ def test_ptq_final_export_alone(ptq_root, corpus, tmp_path):
     shutil.copytree(src_out / "students" / RUN, out / "students" / RUN)
     shutil.copytree(src_out / "hydra", out / "hydra")
     t = RUN.replace("_s0", "-w8a8ptq-rtn-clip-c6_s0")
-    r = _ptq(out, c, dc, "--runs", RUN, "--plan", "w8a8:rtn-clip", "--steps", "none")
+    final, q0, q10 = out / "students" / t, out / "trajectories" / t / "step_00000000", out / "trajectories" / t / "step_00000010"
+    r = _ptq(out, c, dc, "--runs", RUN, "--plan", "w8a8:rtn-clip", "--steps", "first")
     assert r.returncode == 0, r.stdout[-3000:] + r.stderr[-3000:]
-    assert f"{t}: 0 trajectory export(s) + final (0 already done)" in r.stdout
-    assert (out / "students" / t / "student.safetensors").is_file() and not (out / "trajectories" / t).exists()
-    check = [sys.executable, os.path.join(ROOT, "scripts", "check_study.py"), "--root", str(out), "--sizes", "2x24", "--seeds", "0",
-             "--formats", "w8a8", "--methods", "rtn-clip", "--calib-images", "6"]
-    r = subprocess.run(check + ["--study", "ptq_select"], capture_output=True, text=True)
-    lines = r.stdout.splitlines()
-    assert r.returncode == 0, r.stdout + r.stderr
-    assert sum(ln.startswith("PASS  source") for ln in lines) == 1 and any("2x24 w8a8: rtn-clip" in ln and "best on val" in ln for ln in lines)
-    r = subprocess.run(check + ["--study", "ptq"], capture_output=True, text=True)
-    assert r.returncode == 1 and any(ln.startswith("FAIL  source") and "no trajectory export" in ln for ln in r.stdout.splitlines())
-    r = _ptq(out, c, dc, "--runs", RUN, "--plan", "w8a8:rtn-clip")  # --study ptq: the last trajectory export, the same weights
-    assert r.returncode == 0 and "source: copied)" in r.stdout and f"{t}: 1 trajectory export(s) + final (1 already done)" in r.stdout
-    info = json.load(open(out / "trajectories" / t / "step_00000010" / "ptq.json"))
-    assert info["same_weights_as"] == str(out / "students" / t) and info["source"] == str(out / "trajectories" / RUN / "step_00000010")
-    for bad in ("final", "last,none", ""):
+    assert f"{t}: 2 trajectory export(s) + final (0 already done)" in r.stdout and sorted(os.listdir(q0.parent)) == [q0.name, q10.name]
+    info = json.load(open(final / "ptq.json"))
+    assert info["source"] == str(out / "trajectories" / RUN / "step_00000010") and info["same_weights_as"] == str(q10)
+    assert (final / "student.safetensors").read_bytes() == (q10 / "student.safetensors").read_bytes()
+    check = [sys.executable, os.path.join(ROOT, "scripts", "check_study.py"), "--root", str(out), "--study", "ptq_select", "--sizes", "2x24",
+             "--seeds", "0", "--formats", "w8a8", "--methods", "rtn-clip", "--calib-images", "6"]
+    r = subprocess.run(check, capture_output=True, text=True)
+    assert r.returncode == 0 and sum(ln.startswith("PASS  source") for ln in r.stdout.splitlines()) == 2, r.stdout + r.stderr
+    shutil.copy(q0 / "student.safetensors", final / "student.safetensors")  # not the quantized end of training
+    r = subprocess.run(check, capture_output=True, text=True)
+    assert r.returncode == 1 and any(ln.startswith("FAIL  source") and f"NOT the same model as trajectories/{t}/step_00000010" in ln
+                                     for ln in r.stdout.splitlines())
+    for stale in ("weights", "source"):  # remade: a copy with other weights, or one made from the best-val checkpoint
+        if stale == "source":
+            json.dump({**info, "source": str(out / "students" / RUN)}, open(final / "ptq.json", "w"))
+        r = _ptq(out, c, dc, "--runs", RUN, "--plan", "w8a8:rtn-clip", "--steps", "first")
+        assert r.returncode == 0 and "(the end of training: copied)" in r.stdout and "(2 already done)" in r.stdout, (stale, r.stdout[-2000:])
+        assert (final / "student.safetensors").read_bytes() == (q10 / "student.safetensors").read_bytes()
+        assert json.load(open(final / "ptq.json"))["source"] == str(out / "trajectories" / RUN / "step_00000010")
+    r = _ptq(out, c, dc, "--runs", RUN, "--plan", "w8a8:rtn-clip", "--steps", "first")  # nothing to do
+    assert r.returncode == 0 and "(3 already done)" in r.stdout and " -> " not in r.stdout
+    for bad in ("none", "final", "last,none", ""):
         assert _ptq(out, c, dc, "--runs", RUN, "--plan", "w8a8:rtn-clip", "--steps", bad).returncode == 2, bad
+    for d in (out / "trajectories" / RUN).glob("step_*"):
+        shutil.rmtree(d)
+    r = _ptq(out, c, dc, "--runs", RUN, "--plan", "w8a8:rtn-clip")
+    assert r.returncode == 1 and "no trajectory export" in r.stdout and "without trajectory exports" in r.stderr
 
 
 def test_ptq_script_follows_the_runs_data(corpus, tmp_path):
@@ -275,13 +293,17 @@ def test_check_study_ptq(ptq_root):
     assert r.returncode == 1 and any(ln.startswith("FAIL  complete") and "0 of 4 PTQ runs quantized and evaluated" in ln for ln in r.stdout.splitlines())
     r = _check(out, "ptq_select", "--calib-images", "512")  # another calibration set: not done
     assert r.returncode == 1 and "0 of 4 PTQ runs quantized" in r.stdout
-    # the source re-trained after its PTQ: the exports are stale
     from onboard_vlm.students.io import load_student, save_student
 
-    s, cfg = load_student(str(out / "students" / RUN))
-    with torch.no_grad():
-        next(s.parameters()).add_(1.0)
-    save_student(str(out / "students" / RUN), s, {k: v for k, v in cfg.items() if k != "load_teacher_weights"})
+    def change(d):
+        s, cfg = load_student(str(d))
+        with torch.no_grad():
+            next(s.parameters()).add_(1.0)
+        save_student(str(d), s, {k: v for k, v in cfg.items() if k != "load_teacher_weights"})
+
+    change(out / "students" / RUN)  # the best-val checkpoint: not what PTQ quantizes
+    assert _check(out, "ptq_select").returncode == 0
+    change(out / "trajectories" / RUN / "step_00000010")  # the end of training changed after its PTQ: the exports are stale
     r = _check(out, "ptq_select")
     fails = [ln for ln in r.stdout.splitlines() if ln.startswith("FAIL")]
-    assert r.returncode == 1 and len(fails) == 4 and all("NOT from students/" + RUN in ln for ln in fails)
+    assert r.returncode == 1 and len(fails) == 8 and all(f"NOT from trajectories/{RUN}/step_00000010" in ln for ln in fails)
