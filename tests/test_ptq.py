@@ -194,6 +194,37 @@ def test_ptq_script_exports(ptq_root, corpus):
     assert r.stdout.count("(2 already done)") == 4 and "1 run(s)" in r.stdout and " -> " not in r.stdout
 
 
+def test_ptq_final_export_alone(ptq_root, corpus, tmp_path):
+    """--steps none (--study ptq_select): the final export (the best-val checkpoint) alone; check_study.py --study
+    ptq_select accepts it, --study ptq needs the last trajectory export too (the benchmarks'), which a later call adds by
+    copy when the weights are the final export's; a wrong --steps is refused."""
+    src_out, _ = ptq_root
+    c, dc = corpus
+    out = tmp_path / "out"
+    shutil.copytree(src_out / "trajectories" / RUN, out / "trajectories" / RUN)
+    shutil.copytree(src_out / "students" / RUN, out / "students" / RUN)
+    shutil.copytree(src_out / "hydra", out / "hydra")
+    t = RUN.replace("_s0", "-w8a8ptq-rtn-clip-c6_s0")
+    r = _ptq(out, c, dc, "--runs", RUN, "--plan", "w8a8:rtn-clip", "--steps", "none")
+    assert r.returncode == 0, r.stdout[-3000:] + r.stderr[-3000:]
+    assert f"{t}: 0 trajectory export(s) + final (0 already done)" in r.stdout
+    assert (out / "students" / t / "student.safetensors").is_file() and not (out / "trajectories" / t).exists()
+    check = [sys.executable, os.path.join(ROOT, "scripts", "check_study.py"), "--root", str(out), "--sizes", "2x24", "--seeds", "0",
+             "--formats", "w8a8", "--methods", "rtn-clip", "--calib-images", "6"]
+    r = subprocess.run(check + ["--study", "ptq_select"], capture_output=True, text=True)
+    lines = r.stdout.splitlines()
+    assert r.returncode == 0, r.stdout + r.stderr
+    assert sum(ln.startswith("PASS  source") for ln in lines) == 1 and any("2x24 w8a8: rtn-clip" in ln and "best on val" in ln for ln in lines)
+    r = subprocess.run(check + ["--study", "ptq"], capture_output=True, text=True)
+    assert r.returncode == 1 and any(ln.startswith("FAIL  source") and "no trajectory export" in ln for ln in r.stdout.splitlines())
+    r = _ptq(out, c, dc, "--runs", RUN, "--plan", "w8a8:rtn-clip")  # --study ptq: the last trajectory export, the same weights
+    assert r.returncode == 0 and "source: copied)" in r.stdout and f"{t}: 1 trajectory export(s) + final (1 already done)" in r.stdout
+    info = json.load(open(out / "trajectories" / t / "step_00000010" / "ptq.json"))
+    assert info["same_weights_as"] == str(out / "students" / t) and info["source"] == str(out / "trajectories" / RUN / "step_00000010")
+    for bad in ("final", "last,none", ""):
+        assert _ptq(out, c, dc, "--runs", RUN, "--plan", "w8a8:rtn-clip", "--steps", bad).returncode == 2, bad
+
+
 def test_ptq_script_follows_the_runs_data(corpus, tmp_path):
     """Calibration uses the runs' split definition and mixture: runs that disagree, or a mixture other than
     --data_config's, are refused before anything is quantized; untrained runs are an error unless skipped."""

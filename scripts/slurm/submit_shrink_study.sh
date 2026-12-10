@@ -34,11 +34,12 @@
 #               of the floating-point students at --sizes (default as quant; "grid": every --depths x --widths), seed 0,
 #               every --formats (default w8a8,w4a8,w2a8,w8,w4,w2) x --methods (default rtn-clip,rtn-pct,mse-pct,
 #               gptq-pct,qronos-pct; weight-only formats take the weight part), runs <name>-<format>ptq-<method>: no training, no
-#               benchmarks. Choose a method per format on the corpus val split (ptq.json's val fidelity, reported by
-#               check_study.py --study ptq_select), then
+#               benchmarks; the final export alone (students/<run>: the best-val checkpoint). Choose a method per format
+#               on the corpus val split (ptq.json's val fidelity, reported by check_study.py --study ptq_select), then
 #   ptq         the chosen --formats x --methods (required; or one launcher call per format) on every seed, evaluated
-#               like any run (Google's executor in exact fp32). --calib-images / --calib-seed: another calibration set
-#               (runs ...-c<n> / -cs<seed>: the calibration sensitivity check).
+#               like any run (Google's executor in exact fp32): the final export and the last trajectory export (the end
+#               of training, the one the benchmark evaluations use; the same weights: copied). --calib-images /
+#               --calib-seed: another calibration set (runs ...-c<n> / -cs<seed>: the calibration sensitivity check).
 #   memory      no training: the memory of every vision encoder of --depths x --widths on one GPU (scripts/vision_memory.py:
 #               parameters, weight bytes in bf16 and in Google's W8A8 format, peak activation memory at every token
 #               budget with sdpa and eager attention) -> $ONBOARD_VLM_OUT/tables/vision_memory.{json,csv,md}
@@ -507,6 +508,7 @@ if [ ${#PTQ[@]} -gt 0 ]; then  # PTQ: one source run per GPU (all its formats x 
     [ -n "${PLAN[$src]+x}" ] || SRCS+=("$src")
     PLAN[$src]="${PLAN[$src]:+${PLAN[$src]},}$fm"; TARGETS[$src]="${TARGETS[$src]:-} $r"
   done
+  STEPS=""; [ "$STUDY" != ptq_select ] || STEPS=" --steps none"  # selection: the best-val export alone (no benchmarks)
   for ((k = 0; k * PER_NODE < ${#SRCS[@]}; k++)); do
     PN="ovlm-ptq-${STUDY}-${STAMP}-$k"; part=("${SRCS[@]:k*PER_NODE:PER_NODE}"); deps=() members=()
     for src in "${part[@]}"; do [ -z "${TRAIN_JOB[$src]:-}" ] || deps+=("${TRAIN_JOB[$src]}"); read -r -a t <<< "${TARGETS[$src]}"; members+=("${t[@]}"); done
@@ -516,7 +518,7 @@ if [ ${#PTQ[@]} -gt 0 ]; then  # PTQ: one source run per GPU (all its formats x 
     else
       mkdir -p "$PACK_DIR"; : > "$PACK_DIR/$PN.txt"
       for src in "${part[@]}"; do  # afterany: a source that did not train fails its line (and its evaluations find no export)
-        echo "ptq-$src scripts/ptq.py --runs $src --plan ${PLAN[$src]} --calib_images $CALIB_IMAGES --calib_seed $CALIB_SEED" >> "$PACK_DIR/$PN.txt"
+        echo "ptq-$src scripts/ptq.py --runs $src --plan ${PLAN[$src]} --calib_images $CALIB_IMAGES --calib_seed $CALIB_SEED$STEPS" >> "$PACK_DIR/$PN.txt"
       done
       printf '%s\n' "${members[@]}" > "$PACK_DIR/$PN.runs"
       id="$(PART="$PARTITION" chain "$PN" "$PTQ_TIME" "$dep" "$CODE/scripts/slurm/run_pack.sbatch" "$PACK_DIR/$PN.txt")"

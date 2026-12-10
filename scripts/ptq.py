@@ -1,8 +1,9 @@
 """Post-training quantization (PTQ) of trained students with Brevitas, exported in Google's format (docs/quantization.md).
 
-For every run given (a trained floating-point ``gemma4_shrink`` run), every ``--formats`` x ``--methods``, the exports of
-``--steps`` of its trajectory (default: the last) and its final export are quantized (``onboard_vlm/quant/ptq.py``)
-and written as the run ``<run>-<format>ptq-<method>``:
+For every run given (a trained floating-point ``gemma4_shrink`` run), every ``--formats`` x ``--methods``, its final export
+(``students/<run>``: the best-val checkpoint) and the exports of ``--steps`` of its trajectory (default: the last, i.e.
+the end of training, which the benchmark evaluations use; ``none``: the final export alone) are quantized
+(``onboard_vlm/quant/ptq.py``) and written as the run ``<run>-<format>ptq-<method>``:
 
     <root>/trajectories/<ptq run>/step_<n>/   student.safetensors (Google's layout: packed integer weights, fp32 scales,
                                               bf16 rest), student_config.json (quant: <format>), student_stats.json,
@@ -265,7 +266,8 @@ def main() -> None:
     p.add_argument("--methods", default=None, help="comma-separated <weights>-<activations>: weights rtn | mse | gptq | qronos, activations "
                    "clip | pct | mse | max (weight-only formats take the weight part)")
     p.add_argument("--plan", default=None, help="instead of --formats x --methods: comma-separated <format>:<method> pairs")
-    p.add_argument("--steps", default="last", help="trajectory exports to quantize: first, last (comma-separated), all")
+    p.add_argument("--steps", default="last", help="trajectory exports to quantize besides the final export: first, last "
+                   "(comma-separated), all, or none (the final export alone: the best-val checkpoint)")
     p.add_argument("--calib_images", type=int, default=DEFAULT_CALIB_IMAGES)
     p.add_argument("--calib_seed", type=int, default=0)
     p.add_argument("--calib_budgets", default=",".join(map(str, DEFAULT_BUDGETS)), help="token budgets of the calibration images, in turn")
@@ -290,6 +292,8 @@ def main() -> None:
         p.error(f"no output root {out} (--root)")
     if not corpus or not os.path.isdir(corpus):
         p.error(f"no corpus at {corpus!r} (--corpus_root, $ONBOARD_VLM_CORPUS): calibration and export checks use its training split")
+    if a.steps not in ("all", "none") and not set(a.steps.split(",")) <= {"first", "last"}:
+        p.error(f"--steps {a.steps}: first, last (comma-separated), all or none")
     if bool(a.plan) == bool(a.formats or a.methods) or (not a.plan and not (a.formats and a.methods)):
         p.error("give --formats and --methods, or --plan")
     pairs = [tuple(x.split(":", 1)) for x in a.plan.split(",")] if a.plan else [(f, m) for f in a.formats.split(",") for m in a.methods.split(",")]
@@ -351,19 +355,21 @@ def main() -> None:
         steps = sorted(glob.glob(os.path.join(out, "trajectories", run, "step_*")))
         if a.steps == "all":
             want = steps
+        elif a.steps == "none":
+            want = []
         else:
-            want = sorted({steps[0] if w == "first" else steps[-1] for w in a.steps.split(",") if steps and w in ("first", "last")})
+            want = sorted({steps[0] if w == "first" else steps[-1] for w in a.steps.split(",") if steps})
         for fmt, method in plan:
             target = ptq_name(run, fmt, method, a.calib_images, a.calib_seed)
-            done, made = 0, {}  # made: sha256 of a source's weights -> its quantized export (this format x method)
-            for src in want + [final_src]:  # the final export last: students/<target> marks the PTQ run as complete
-                dst = os.path.join(out, "students", target) if src == final_src else os.path.join(out, "trajectories", target, os.path.basename(src))
-                h = sha256(os.path.join(src, "student.safetensors"))
+            # the final export last: students/<target> marks the PTQ run as complete
+            todo = [(src, os.path.join(out, "students", target) if src == final_src else os.path.join(out, "trajectories", target, os.path.basename(src)),
+                     sha256(os.path.join(src, "student.safetensors"))) for src in want + [final_src]]
+            made = {h: dst for src, dst, h in todo if os.path.isfile(os.path.join(dst, "student.safetensors"))}  # sha256 of the
+            done = sum(os.path.isfile(os.path.join(dst, "student.safetensors")) for _, dst, _ in todo)  # weights -> quantized export
+            for src, dst, h in todo:
                 if os.path.isfile(os.path.join(dst, "student.safetensors")):
-                    done += 1
-                    made.setdefault(h, dst)
                     continue
-                if h in made:  # the same weights as an export quantized above: the same quantized model
+                if h in made:  # the same weights as an export of this PTQ run (made now or before): the same quantized model
                     reuse_export(made[h], src, dst)
                     print(f"[ptq] {os.path.relpath(src, out)} -> {os.path.relpath(dst, out)} (the weights of {os.path.relpath(made[h], out)}'s "
                           "source: copied)", flush=True)

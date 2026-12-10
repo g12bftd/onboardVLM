@@ -20,7 +20,8 @@ skipped (an lmms-eval task counts as done when any results file under ``eval/e3`
 earlier one-job-per-category layout), so the script can be re-run. Jobs run in parallel, one per GPU, over every ``--run_dir`` given.
 ``--steps`` picks exports: ``first``, ``last`` (the latest so far, for a run still training), step numbers, or all.
 ``--require_trained``: a run whose training has not finished (no ``<output root>/students/<run_id>`` export) is not
-evaluated and counts as a failure, so ``last`` is always the final export (the study launcher's evaluation jobs).
+evaluated and counts as a failure, so ``last`` is always the end of training (the study launcher's evaluation jobs; the
+final export ``students/<run_id>`` is the best-val checkpoint: the same weights when the best validation was the last).
 ``--teacher`` evaluates the original encoder once (E2, E3) into ``<run_dir>`` as the reference line of the plots; with a
 quantized teacher (``--teacher_config gemma4_e2b_w8a8``: Google's W8A8 vision tower) the VLM runs with that tower, and
 the blind control is not repeated (it never sees the tower: the floating-point teacher's reference has it).

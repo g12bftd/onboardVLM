@@ -293,9 +293,9 @@ def test_ptq_study_jobs(tmp_path):
     assert not any(n.startswith("ovlm-eval") for n in jobs)  # selection uses ptq.json's val fidelity only
     spec = (tmp_path / "logs" / "packs" / f"{ptq[0][1]}.txt").read_text().splitlines()
     assert [ln.split()[0] for ln in spec] == [f"ptq-{P}L8_D384_x1-none_s{s}" for s in (0, 1)]
-    assert all(" scripts/ptq.py --runs " in ln and " --calib_images 512 --calib_seed 0" in ln for ln in spec)
+    assert all(" scripts/ptq.py --runs " in ln and " --calib_images 512 --calib_seed 0 --steps none" in ln for ln in spec)  # best-val alone
     assert "--plan w8a8:rtn-clip,w8a8:rtn-pct,w8a8:mse-pct,w8a8:gptq-pct,w8a8:qronos-pct,w4a8:rtn-clip," in spec[0] and spec[0].endswith(
-        "w2:rtn,w2:mse,w2:gptq,w2:qronos --calib_images 512 --calib_seed 0")
+        "w2:rtn,w2:mse,w2:gptq,w2:qronos --calib_images 512 --calib_seed 0 --steps none")
     runs = (tmp_path / "logs" / "packs" / f"{ptq[0][1]}.runs").read_text().split()
     assert len(runs) == 2 * 27 and f"{P}L8_D384_x1-none-w4a8ptq-gptq-pct_s1" in runs
     log.unlink()
@@ -305,7 +305,7 @@ def test_ptq_study_jobs(tmp_path):
     ptq = [j for n, j in jobs.items() if n.startswith("ovlm-ptq-ptq")]
     assert len(ptq) == 1
     spec = (tmp_path / "logs" / "packs" / f"{ptq[0][1]}.txt").read_text()
-    assert "--plan w4a8:gptq-pct --calib_images 128 --calib_seed 0" in spec
+    assert "--plan w4a8:gptq-pct --calib_images 128 --calib_seed 0\n" in spec  # and the last trajectory export (the benchmarks')
     ev = [j for n, j in jobs.items() if n.startswith("ovlm-eval-ptq") and "ptq-gptq-pct-c128" in j[3]]
     assert len(ev) == 1 and ev[0][2] == "afterany:" + ":".join(map(str, attempts[ptq[0][1]]))
     assert all(f"{P}L8_D384_x1-none-w4a8ptq-gptq-pct-c128_s{s}" in ev[0][3] for s in (0, 1)) and "--teacher_config gemma4_e2b " in ev[0][3]

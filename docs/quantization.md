@@ -157,9 +157,12 @@ Read off the checkpoints at the pinned revisions (`onboard_vlm/quant/google.py`,
 `scripts/ptq.py` writes `<run>-<format>ptq-<method>[-c<n>][-cs<seed>]_s<seed>`. The method is `<weights>-<activations>`,
 or `<weights>` alone for weight-only formats. Example: `lit_e2b_it_..._x1-none-w4a8ptq-gptq-pct_s0`.
 
-- `trajectories/<ptq run>/step_<n>/` is the PTQ of the source's last trajectory export (`--steps`), evaluated by
-  `trajectory_eval.py` like any run.
-- `students/<ptq run>/` is the PTQ of its final export, and marks the run done.
+- `students/<ptq run>/` is the PTQ of the source's final export (`students/<run>`: the best-val checkpoint), and marks
+  the run done. `check_study.py` chooses the method on its val fidelity.
+- `trajectories/<ptq run>/step_<n>/` is the PTQ of the source's last trajectory export (`--steps`; the end of
+  training), evaluated by `trajectory_eval.py` like any run: the benchmarks of every run, floating point or not, are
+  of that export. `--study ptq` makes both; `--study ptq_select`, which runs no benchmark, the final export alone
+  (`--steps none`).
 
 Each export directory holds:
 
@@ -263,8 +266,10 @@ python scripts/ptq.py --runs lit_e2b_it_full280_mse_mx0.0_lr0.001_L8_D384_x1-non
 `--sizes grid` takes every size of `--depths` x `--widths`. PTQ jobs run one source run per GPU, four per node, after
 the source's training (`--ptq-time`, default 12 h). They are resumable: each export is written atomically and finished
 ones are skipped. `scripts/ptq.py` does the cheapest methods first (rtn, mse, gptq, qronos), so an export too long for
-a job's time limit holds up only the more expensive ones. A final export with the same weights as the last trajectory
-export (sha256) gets its quantized model by copy (`ptq.json`: `same_weights_as`).
+a job's time limit holds up only the more expensive ones. `--study ptq_select` quantizes each source's final export
+(the best-val checkpoint) alone. `--study ptq` also quantizes the last trajectory export (the end of training, which
+the benchmarks evaluate); when the two have the same weights (sha256; the best validation was the last one), the
+quantized model is copied (`ptq.json`: `same_weights_as`), also from a final export made by `--study ptq_select`.
 
 **On 30-minute debug nodes**, one hidden width at a time. `--partition debug` puts the PTQ jobs on debug, at most
 00:30:00 each with 12 attempts (`--retries`). Each attempt continues from the finished exports, so a job needs about

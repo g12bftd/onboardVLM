@@ -124,9 +124,10 @@ python scripts/raw_scores.py                          # the table; <root>/tables
   A resumed run replays the batches of its interrupted half epoch. If a checkpoint is corrupt, delete it: the
   next attempt resumes from the next newest.
 * **Evaluations.** One job per training job, after all of its attempts (`afterany`), with `--require_trained`:
-  only finished runs are evaluated, so `last` is always the final export. Finished benchmarks are skipped, so a
-  timed-out evaluation continues where it stopped; one that ran before its runs were trained is submitted again
-  by re-running the command. `--first-seeds 0`: step 0 of a teacher-initialised student is the same for every
+  only finished runs are evaluated, so `last` is always the end of training (the last trajectory export; the final
+  export `students/<run>` is the best-val checkpoint, the same weights when the best validation was the last one).
+  Finished benchmarks are skipped, so a timed-out evaluation continues where it stopped; one that ran before its
+  runs were trained is submitted again by re-running the command. `--first-seeds 0`: step 0 of a teacher-initialised student is the same for every
   seed (deterministic init), so it is evaluated on seed 0 only (`check_study.py` checks the step-0 exports are
   identical). Random-initialised students differ per seed, so every seed's step 0 is evaluated.
 * **Same recipe.** Before submitting, every new run's overrides are compared with those of its size's seed-0,

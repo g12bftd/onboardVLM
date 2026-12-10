@@ -32,8 +32,9 @@
 | ptq``; scripts/ptq.py) of the floating-point students at ``--sizes`` (or ``grid``), for ``--formats`` x ``--methods``
 (weight-only formats take the weight part) and the calibration set of ``--calib-images`` / ``--calib-seed``:
 
-* source      every PTQ run was made from its source run's exports as they are now: its last trajectory export and its
-              final export (sha256 in ptq.json);
+* source      every PTQ run was made from its source run's exports as they are now (sha256 in ptq.json): its final
+              export (the best-val checkpoint, on which a method is chosen) and, ``--study ptq``, its last trajectory
+              export (the end of training, which the benchmarks evaluate; ``ptq_select`` quantizes the final export alone);
 * export      every export reloads as evaluation loads it (Google's executor) and computes what the Brevitas model it was
               written from computes (ptq.json's export check), with the format and method of its name;
 * calibration every PTQ run of a calibration set used the same images (manifest sha256), drawn from the training split;
@@ -435,7 +436,10 @@ def ptq_checks(a, out: str, tasks: list[str], seeds: list[int]) -> None:
                 if not os.path.isfile(os.path.join(final, "student.safetensors")):
                     todo.append(f"{r}: not quantized")
                     continue
-                for d, sd in ((steps(r)[-1:] or [None])[0], (steps(source)[-1:] or [None])[0]), (final, os.path.join(out, "students", source)):
+                pairs = [(final, os.path.join(out, "students", source))]  # the best-val export: the selection's
+                if a.study == "ptq" or steps(r):  # the last trajectory export: the benchmarks' (ptq_select quantizes the final alone)
+                    pairs.insert(0, ((steps(r)[-1:] or [None])[0], (steps(source)[-1:] or [None])[0]))
+                for d, sd in pairs:
                     if d is None or sd is None:
                         report("FAIL", "source", f"{r}: no trajectory export of the PTQ run or of its source {source}")
                         continue
