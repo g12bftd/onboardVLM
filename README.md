@@ -257,7 +257,7 @@ RAW_ROOT=/data/raw LMDB_ROOT=/data/lmdb CORPUS_ROOT=/data/corpus WORKERS=32 bash
 pytest
 ```
 
-255 tests, CPU-only and offline (tiny random Gemma 4). They cover:
+451 tests, CPU-only and offline (tiny random Gemma 4). They cover:
 
 * geometry parity with `Gemma4ImageProcessor`;
 * teacher/student shape parity for every family;
