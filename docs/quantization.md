@@ -59,10 +59,13 @@ Read off the checkpoints at the pinned revisions (`onboard_vlm/quant/google.py`,
   cost almost nothing in bytes.
 - **The layout is Google's**: transformers' `QuantizedLinear` (`num_bits` 8 / 4 / 2) loads an export as it loads
   Google's checkpoint.
-- **Bytes**: the export's exact bytes are `student_stats.json`'s `deployed_bytes`. Every size's 8 / 4 / 2-bit
-  weights are in `scripts/vision_memory.py`.
-- **Weight-only formats** isolate what activation quantization costs. Their exports store zero activation scales,
-  which transformers treats as "not quantized".
+- **Bytes**: the export's exact bytes are `student_stats.json`'s `deployed_bytes`. Every size's weight bytes in every
+  format, and the peak memory over every operation, are in `scripts/memory_table.py` (`docs/memory.md`).
+- **Weight-only formats** isolate what activation quantization costs: they differ from the floating-point student by
+  their weights alone. Their exports store zero activation scales, which transformers treats as "not quantized", and
+  keep Gemma 4's float clip (the 4 clip bounds of every linear, bf16): with `a8` the int8 grid replaces the clip, as
+  in Google's W8A8 tower (`use_clipped_linears: false`); without it, nothing would, and dropping it would change the
+  model beyond its weights.
 
 ## 3. Two implementations, one arithmetic, verified
 
@@ -258,4 +261,23 @@ python scripts/ptq.py --runs lit_e2b_it_full280_mse_mx0.0_lr0.001_L8_D384_x1-non
 ```
 
 `--sizes grid` takes every size of `--depths` x `--widths`. PTQ jobs run one source run per GPU, four per node, after
-the source's training (`--ptq-time`, default 12 h; resumable: finished exports are skipped).
+the source's training (`--ptq-time`, default 12 h). They are resumable: each export is written atomically and finished
+ones are skipped. `scripts/ptq.py` does the cheapest methods first (rtn, mse, gptq, qronos), so an export too long for
+a job's time limit holds up only the more expensive ones. A final export with the same weights as the last trajectory
+export (sha256) gets its quantized model by copy (`ptq.json`: `same_weights_as`).
+
+**On 30-minute debug nodes**, one hidden width at a time. `--partition debug` puts the PTQ jobs on debug, at most
+00:30:00 each with 12 attempts (`--retries`). Each attempt continues from the finished exports, so a job needs about
+as many attempts as half hours of work. `--eval-partition normal` keeps the benchmark evaluations, whose single
+benchmarks take longer than 30 minutes, on normal nodes.
+
+```bash
+S="bash scripts/slurm/submit_shrink_study.sh --account <project>"
+$S --study ptq_select --sizes 2x256,4x256,8x256,12x256,16x256 --partition debug --status -- allow_missing_sources=true   # check first: nothing to train
+$S --study ptq_select --sizes 2x256,4x256,8x256,12x256,16x256 --partition debug -- allow_missing_sources=true
+$S --study ptq_select --sizes 2x384,4x384,8x384,12x384,16x384 --partition debug -- allow_missing_sources=true
+$S --study ptq_select --sizes 2x512,4x512,8x512,12x512,16x512 --partition debug --retries 20 -- allow_missing_sources=true
+$S --study ptq_select --sizes 2x768,4x768,8x768,12x768,16x768 -- allow_missing_sources=true          # normal nodes: a 768-wide GPTQ / Qronos export may not fit in 30 minutes
+python scripts/check_study.py --study ptq_select --sizes grid --seeds 0
+$S --study ptq --sizes 2x256,4x256,8x256,12x256,16x256 --formats w8a8 --methods <chosen> --partition debug --eval-partition normal --evals e1,lmms --lmms-tasks six -- allow_missing_sources=true
+```

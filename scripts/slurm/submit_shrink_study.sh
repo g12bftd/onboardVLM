@@ -67,6 +67,13 @@
 # teacher-initialised student is the same at step 0 for every seed: scripts/check_study.py checks it).
 # --status (= --dry-run) prints, per run and evaluation, done / queued / to submit, and the counts.
 #
+# Partitions: --partition <p> for training and PTQ jobs, --eval-partition <p> for evaluation and measurement jobs
+# (default: --partition; neither given: the batch scripts' "normal"). On "debug" (CSCS Alps: 30-minute jobs) a job's
+# time limit is at most 00:30:00 (--time / --ptq-time / --eval-time default to it) and --retries defaults to 12: each
+# attempt continues the previous one (training from its last checkpoint, PTQ from its last finished export,
+# evaluation from its last finished benchmark), so a job needs as many attempts as half hours of work, and any single
+# PTQ export or benchmark must fit in one attempt.
+#
 # --teacher gemma4_e2b | gemma4_e4b: the LM-input space distilled into (in every run name); --eval-vlms e2b,e4b also
 # evaluates every student in the other VLM (E3 + general suite, in eval_vlm_<key>/); --only '<glob>' keeps the
 # configurations whose run name matches. Re-running is safe: finished runs ($ONBOARD_VLM_OUT/students/<run_id>) and
@@ -75,6 +82,7 @@
 set -euo pipefail
 [ -n "${ONBOARD_VLM_OUT:-}" ] || source "$(cd "$(dirname "$0")/.." && pwd)/paths.sh" >/dev/null  # the paths, unless already sourced
 ACCOUNT="" STUDY="" SEEDS="" TIME="24:00:00" EVAL_TIME="24:00:00" DRY="" LIST="" TEACHER_CFG="gemma4_e2b"
+PARTITION="" EVAL_PARTITION="" GIVEN=" "  # GIVEN: the options given (debug defaults apply to the others)
 LIT_STUDENT="8 768" LIT_OBJECTIVE="mse" LIT_INPUT="full280" LIT_LR="0.001" MD_SCALE="1.0" LMMS_STEPS="last" EVALS="e1,e2,e3,lmms"
 EVAL_VLMS="" ONLY="*" DEPTHS="2 4 8 12 16" WIDTHS="256 384 512 768" PER_NODE=4
 LIT_INIT="teacher" RETRIES=3 LMMS_TASKS="" FIRST_SEEDS="" ALLOW_RECIPE="" SIZES=""
@@ -86,8 +94,10 @@ while [ $# -gt 0 ]; do
     --account) ACCOUNT="$2"; shift 2 ;;
     --study) STUDY="$2"; shift 2 ;;
     --seeds) SEEDS="$2"; shift 2 ;;
-    --time) TIME="$2"; shift 2 ;;
-    --eval-time) EVAL_TIME="$2"; shift 2 ;;
+    --time) TIME="$2"; GIVEN+="time "; shift 2 ;;
+    --eval-time) EVAL_TIME="$2"; GIVEN+="eval-time "; shift 2 ;;
+    --partition) PARTITION="$2"; shift 2 ;;          # Slurm partition of training and PTQ jobs (default: normal); debug: see above
+    --eval-partition) EVAL_PARTITION="$2"; shift 2 ;;  # of evaluation and measurement jobs (default: --partition)
     --teacher) TEACHER_CFG="$2"; shift 2 ;;          # gemma4_e2b | gemma4_e4b: the LM-input space distilled into
     --eval-vlms) EVAL_VLMS="$2"; shift 2 ;;          # e.g. e2b,e4b: also evaluate every student in these VLMs
     --only) ONLY="$2"; shift 2 ;;                    # globs over run names, comma-separated (any matches)
@@ -107,11 +117,11 @@ while [ $# -gt 0 ]; do
     --methods) PTQ_METHODS="$2"; shift 2 ;;          # ptq studies: PTQ methods <weights>-<activations>, comma-separated
     --calib-images) CALIB_IMAGES="$2"; shift 2 ;;    # ptq studies: calibration images (default 512)
     --calib-seed) CALIB_SEED="$2"; shift 2 ;;        # ptq studies: seed of the calibration images (default 0)
-    --ptq-time) PTQ_TIME="$2"; shift 2 ;;            # ptq studies: time limit of a PTQ job (default 12:00:00)
+    --ptq-time) PTQ_TIME="$2"; GIVEN+="ptq-time "; shift 2 ;;  # ptq studies: time limit of a PTQ job (default 12:00:00)
     --zo-lrs) ZO_LRS="${2//,/ }"; shift 2 ;;         # zo_lr study: MeZO learning rates, decimals
     --zo-lr) ZO_LR="$2"; shift 2 ;;                  # zo study: MeZO's learning rate (all parameters), a decimal
     --zo-lr-nh) ZO_LR_NH="$2"; shift 2 ;;            # zo study: MeZO's learning rate (norms + head; default --zo-lr)
-    --retries) RETRIES="$2"; shift 2 ;;              # attempts per job (afternotok chain; default 3)
+    --retries) RETRIES="$2"; GIVEN+="retries "; shift 2 ;;  # attempts per job (afternotok chain; default 3, 12 on debug)
     --lmms-tasks) LMMS_TASKS="$2"; shift 2 ;;        # suite benchmarks: lmms-eval task names or sets (six), comma-separated
     --first-seeds) FIRST_SEEDS="$2"; shift 2 ;;      # seeds whose first export gets the suite (default: every seed)
     --allow-recipe-change) ALLOW_RECIPE=1; shift ;;  # train even if a run's overrides differ from its seed-0 run's
@@ -122,6 +132,12 @@ while [ $# -gt 0 ]; do
   esac
 done
 [ -n "$ACCOUNT" ] || [ -n "$DRY" ] || { echo "--account <project> is required" >&2; exit 2; }
+EVAL_PARTITION="${EVAL_PARTITION:-$PARTITION}"
+DEBUG_TIME="00:30:00"  # the debug partition's time limit
+given() { [[ "$GIVEN" == *" $1 "* ]]; }
+if [ "$PARTITION" = debug ]; then given time || TIME="$DEBUG_TIME"; given ptq-time || PTQ_TIME="$DEBUG_TIME"; fi
+if [ "$EVAL_PARTITION" = debug ]; then given eval-time || EVAL_TIME="$DEBUG_TIME"; fi
+if [ "$PARTITION" = debug ] || [ "$EVAL_PARTITION" = debug ]; then given retries || RETRIES=12; fi
 case "$LIT_INIT" in teacher|random) ;; *) echo "--init teacher | random" >&2; exit 2 ;; esac
 [ -n "$SEEDS" ] || case "$STUDY" in zo_lr|ptq_select) SEEDS="0" ;; *) SEEDS="0,1,2" ;; esac  # selection studies: one seed
 [ -n "$SIZES" ] || case "$STUDY" in zo) SIZES="12x512 8x384 4x256" ;; zo_lr) SIZES="8x384" ;; *) SIZES="16x768 12x512 8x384 4x256" ;; esac
@@ -266,22 +282,32 @@ declare -A QUEUED
 if command -v squeue >/dev/null 2>&1; then
   while read -r jid jname; do QUEUED[$jname]="${QUEUED[$jname]:+${QUEUED[$jname]}:}$jid"; done < <(squeue -u "$ME" -h -o '%i %j' 2>/dev/null || true)
 fi
-chain() {  # chain <job-name> <time> <job ids to wait for (afterany), or ""> <batch script> <args...>: prints the attempts' ids
-  local name="$1" time="$2" dep="$3" ids="" id k d; shift 3
+secs() {  # secs <[D-]HH:MM:SS>: seconds
+  local t="$1" d=0 h m s
+  if [[ "$t" == *-* ]]; then d="${t%%-*}"; t="${t#*-}"; fi
+  IFS=: read -r h m s <<< "$t"
+  echo $(( 10#$d * 86400 + 10#$h * 3600 + 10#$m * 60 + 10#${s:-0} ))
+}
+limit() {  # limit <time> <partition>: the time, at most the debug partition's limit there
+  if [ "$2" = debug ] && [ "$(secs "$1")" -gt "$(secs "$DEBUG_TIME")" ]; then echo "$DEBUG_TIME"; else echo "$1"; fi
+}
+chain() {  # [PART=<partition>] chain <job-name> <time> <job ids to wait for (afterany), or ""> <batch script> <args...>: prints the attempts' ids
+  local name="$1" time="$2" dep="$3" part="${PART:-}" ids="" id k d; shift 3
+  time="$(limit "$time" "$part")"
   for ((k = 1; k <= RETRIES; k++)); do  # attempt k runs only if attempts 1 .. k-1 all ended without success
     if [ "$k" -eq 1 ]; then d="${dep:+afterany:$dep}"; else d="afternotok:$ids"; fi
-    id=$(sbatch --parsable --account="$ACCOUNT" --time="$time" --job-name="$name" --output="$SLURM_LOG_DIR/%x-%j.out" \
+    id=$(sbatch --parsable --account="$ACCOUNT" ${part:+--partition=$part} --time="$time" --job-name="$name" --output="$SLURM_LOG_DIR/%x-%j.out" \
       --kill-on-invalid-dep=yes ${d:+--dependency=$d} "$@") || { echo "  FAILED   sbatch of $name (attempt $k): run this again later" >&2; return 1; }
     ids="${ids:+$ids:}${id%%;*}"
   done
   echo "  submit   $name -> jobs $ids${dep:+ after $dep}" >&2
   echo "$ids"
 }
-sub() {  # sub <job-name> <time> <job ids to wait for, or ""> <args for run.sbatch...>; prints the job ids
-  local name="$1" time="$2" dep="$3"; shift 3
+sub() {  # sub <job-name> <time> <job ids to wait for, or ""> <args for run.sbatch...>: an evaluation or measurement job; prints the job ids
+  local name="$1" time="$(limit "$2" "$EVAL_PARTITION")" dep="$3"; shift 3
   if [ -n "${QUEUED[$name]:-}" ]; then echo "  queued   $name (jobs ${QUEUED[$name]})" >&2; echo "${QUEUED[$name]}"; return; fi
-  if [ -n "$DRY" ]; then echo "  submit   $name ($time, $RETRIES attempts)${dep:+ after $dep}: $*" >&2; echo "<$name>"; return; fi
-  chain "$name" "$time" "$dep" "$JOB" "$@"
+  if [ -n "$DRY" ]; then echo "  submit   $name ($time${EVAL_PARTITION:+ on $EVAL_PARTITION}, $RETRIES attempts)${dep:+ after $dep}: $*" >&2; echo "<$name>"; return; fi
+  PART="$EVAL_PARTITION" chain "$name" "$time" "$dep" "$JOB" "$@"
 }
 evals_left() {  # evals_left <trajectory_eval.py args...>: "<run dir> <evaluations still to run>" per run it would evaluate
   "$PY" "$CODE/scripts/trajectory_eval.py" "$@" --lmms_python dry --dry_run 2>/dev/null \
@@ -465,9 +491,9 @@ if [ ${#TODO[@]} -gt 0 ]; then
       [ -n "$DRY" ] || echo "$RUN $CMD" >> "$SPEC"
     done
     if [ -n "$DRY" ]; then
-      id="<$PN>"; echo "  submit   $PN ($TIME, $RETRIES attempts, ${#members[@]} runs, one per GPU): ${members[*]}" >&2
+      id="<$PN>"; echo "  submit   $PN ($(limit "$TIME" "$PARTITION")${PARTITION:+ on $PARTITION}, $RETRIES attempts, ${#members[@]} runs, one per GPU): ${members[*]}" >&2
     else
-      id="$(chain "$PN" "$TIME" "" "$CODE/scripts/slurm/run_pack.sbatch" "$SPEC")"
+      id="$(PART="$PARTITION" chain "$PN" "$TIME" "" "$CODE/scripts/slurm/run_pack.sbatch" "$SPEC")"
       echo "           runs: ${members[*]} (logs: \$SLURM_LOG_DIR/<run>-<job id>.out)" >&2
     fi
     for r in "${members[@]}"; do TRAIN_JOB[$r]="$id"; done
@@ -486,14 +512,14 @@ if [ ${#PTQ[@]} -gt 0 ]; then  # PTQ: one source run per GPU (all its formats x 
     for src in "${part[@]}"; do [ -z "${TRAIN_JOB[$src]:-}" ] || deps+=("${TRAIN_JOB[$src]}"); read -r -a t <<< "${TARGETS[$src]}"; members+=("${t[@]}"); done
     dep="$(printf '%s\n' "${deps[@]}" | tr ':' '\n' | sed '/^$/d' | sort -u | paste -sd:)"
     if [ -n "$DRY" ]; then
-      id="<$PN>"; echo "  submit   $PN ($PTQ_TIME, $RETRIES attempts, ${#part[@]} source runs, one per GPU)${dep:+ after $dep}: ${part[*]}" >&2
+      id="<$PN>"; echo "  submit   $PN ($(limit "$PTQ_TIME" "$PARTITION")${PARTITION:+ on $PARTITION}, $RETRIES attempts, ${#part[@]} source runs, one per GPU)${dep:+ after $dep}: ${part[*]}" >&2
     else
       mkdir -p "$PACK_DIR"; : > "$PACK_DIR/$PN.txt"
       for src in "${part[@]}"; do  # afterany: a source that did not train fails its line (and its evaluations find no export)
         echo "ptq-$src scripts/ptq.py --runs $src --plan ${PLAN[$src]} --calib_images $CALIB_IMAGES --calib_seed $CALIB_SEED" >> "$PACK_DIR/$PN.txt"
       done
       printf '%s\n' "${members[@]}" > "$PACK_DIR/$PN.runs"
-      id="$(chain "$PN" "$PTQ_TIME" "$dep" "$CODE/scripts/slurm/run_pack.sbatch" "$PACK_DIR/$PN.txt")"
+      id="$(PART="$PARTITION" chain "$PN" "$PTQ_TIME" "$dep" "$CODE/scripts/slurm/run_pack.sbatch" "$PACK_DIR/$PN.txt")"
     fi
     echo "           quantizes: ${members[*]}" >&2
     for r in "${members[@]}"; do TRAIN_JOB[$r]="$id"; done

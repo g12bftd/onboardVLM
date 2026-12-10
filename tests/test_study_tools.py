@@ -144,7 +144,8 @@ def test_scripts_find_the_output_root_without_sourcing_paths(tmp_path):
 
 Q = P.replace("_e2b_it_", "_e2b_it_w8a8_")
 PTQ_RUNS = (("w8a8", "rtn-pct"), ("w4", "gptq"))
-WEIGHT_BYTES = {"bf16": 60_000_000, "w8a8": 32_000_000, "w4a8": 18_000_000, "w2a8": 11_000_000}
+WEIGHT_BYTES = {"bf16": 60_000_000, "w8a8": 32_000_000, "w4a8": 18_000_000, "w2a8": 11_000_000, "w8": 32_001_000, "w4": 18_001_000,
+                "w2": 11_001_000}
 
 
 def quant_study(tmp):
@@ -258,5 +259,43 @@ def test_raw_scores_quant(tmp_path):
     assert all(x["snapshot"] == "final" for x in got.values())
     assert float(got["w8a8", "fp", "", "1"]["chartqa"]) == 58.0 and float(got["fp", "w4", "gptq", "0"]["pope"]) == 40.0
     assert got["fp", "fp", "", "0"]["weight_bytes"] == "60000000" and got["fp", "w8a8", "rtn-pct", "0"]["weight_bytes"] == "32000000"
-    assert got["fp", "w4", "gptq", "1"]["weight_bytes"] == "18000000"  # weight-only: the bytes of its a8 counterpart
+    assert got["fp", "w4", "gptq", "1"]["weight_bytes"] == "18001000"  # weight-only: its own bytes (the a8 tensors + the float clip)
+    assert got["fp", "w4", "gptq", "1"]["peak_bytes"] == ""  # no export config here: no memory model (test_raw_scores_memory)
     assert "17.2" in r.stdout and "mean ± sd" in r.stdout  # W4 weights in MiB; a seed summary per condition
+
+
+def test_raw_scores_memory(tmp_path):
+    """The memory columns: the memory model of each row's architecture (from its export's student_config.json) in the
+    row's precision, at the worst-case image of the memory budget (layer-wise and resident weights; the attention of
+    --memory_attention); the teacher rows: the teacher's tower in bf16 and Google's W8A8."""
+    import csv
+
+    from onboard_vlm.memory_model import max_patches, spec_from_config, student_memory, teacher_spec
+
+    out = tmp_path / "out"
+    lmms(out / "trajectories" / "_teacher_e2b" / "eval" / "lmms", 0.8)
+    lmms(out / "trajectories" / "_teacher_e2b_w8a8" / "eval" / "lmms", 0.78)
+    tiny = {"vision_hidden": 48, "vision_layers": 3}
+    for L, D, suffix in ((2, 24, ""), (2, 24, "-w4a8ptq-gptq-pct"), (3, 48, "")):
+        st = out / "trajectories" / f"{P}L{L}_D{D}_x1-none{suffix}_s0" / "step_00000010"
+        st.mkdir(parents=True)
+        cfg = {"name": "gemma4_shrink", "num_hidden_layers": L, "hidden_size": D, "init": "teacher", "out_dim": 48, "tiny": tiny}
+        json.dump(cfg if not suffix else {**cfg, "quant": "w4a8"}, open(st / "student_config.json", "w"))
+        lmms(st / "eval" / "lmms", 0.5)
+    r = subprocess.run([sys.executable, os.path.join(ROOT, "scripts", "raw_scores.py"), "--root", str(out), "--memory_budget", "140",
+                        "--memory_attention", "fused"], capture_output=True, text=True, check=True)
+    rows = {(x["model"], x["student_precision"]): x for x in csv.DictReader(open(out / "tables" / "raw_scores.csv"))}
+    N = max_patches(140)
+    for (L, D), prec in (((2, 24), "fp"), ((2, 24), "w4a8"), ((3, 48), "fp")):
+        spec = spec_from_config({"name": "gemma4_shrink", "num_hidden_layers": L, "hidden_size": D, "out_dim": 48, "tiny": tiny})
+        want, res = student_memory(spec, prec, N, attention="fused"), student_memory(spec, prec, N, attention="fused", weights="resident")
+        row = rows[f"{L}x{D}", prec]
+        assert int(row["peak_bytes"]) == want["peak_bytes"] and int(row["resident_peak_bytes"]) == res["peak_bytes"] > want["peak_bytes"]
+        assert int(row["weight_bytes"]) == want["weight_bytes"]
+    assert int(rows["2x24", "w4a8"]["weight_bytes"]) < int(rows["2x24", "fp"]["weight_bytes"])
+    t = teacher_spec({"tiny": tiny})
+    for name, prec in (("teacher", "fp"), ("teacher W8A8 (Google)", "w8a8")):
+        want = student_memory(t, prec, N, attention="fused")
+        assert (int(rows[name, ""]["peak_bytes"]), int(rows[name, ""]["weight_bytes"]), int(rows[name, ""]["params"])) == \
+            (want["peak_bytes"], want["weight_bytes"], want["parameters"])
+    assert f"worst-case image of 140 tokens ({N} patches), attention fused" in r.stdout

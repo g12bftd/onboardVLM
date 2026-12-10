@@ -38,7 +38,7 @@ at 16 x 768).
 | `init` | 8 x 384: teacher-uniform, teacher-first, random | does inheriting the teacher's weights matter, and how? |
 | `grid --init random` | the grid, randomly initialised (`student.init=random`, runs `..._x1-none-random_s<seed>`) | what distillation alone reaches, without the teacher's weights |
 | `checks` | no training: lmms-eval's constant-answer dummy model and its own Gemma 4 on every benchmark of `--lmms-tasks` | what the scores are checked against (`scripts/check_study.py`) |
-| `memory` | no training: every encoder of `--depths` x `--widths` on one GPU (`scripts/vision_memory.py`) | parameters, weight bytes (bf16, Google's format with 8 / 4 / 2-bit linears), peak activation memory per token budget (sdpa / eager), in bytes -> `tables/vision_memory.{json,csv,md}` |
+| `memory` | no training: every encoder of `--depths` x `--widths` on one GPU (`scripts/vision_memory.py`) | parameters, weight bytes (bf16, Google's format with 8 / 4 / 2-bit linears), peak activation memory per token budget (sdpa / eager), in bytes -> `tables/vision_memory.{json,csv,md}`. Measured on PyTorch. The per-operation memory model (no GPU, every precision): `python scripts/memory_table.py` (`docs/memory.md`) |
 | `quant` | `--sizes` (16x768, 12x512, 8x384, 4x256) x (fp \| Google's W8A8 teacher), floating-point students | what distilling from the quantized teacher costs ([quantization.md](quantization.md)) |
 | `ptq_select`, `ptq` | no training: post-training quantization (Brevitas, Google's format) of the students at `--sizes`, `--formats` (w8a8, w4a8, w2a8, w8, w4, w2) x `--methods`; seed 0 and val fidelity only, then the chosen methods on every seed, evaluated | what 8 / 4 / 2-bit weights and int8 activations cost each size, and which PTQ method to use ([quantization.md](quantization.md)) |
 | `zo_lr`, `zo` | MeZO (all parameters / norms + head) and a closed-form ridge head vs backpropagation, at 12x512, 8x384, 4x256 | distillation without backpropagation ([no_backprop.md](no_backprop.md)) |
@@ -113,6 +113,9 @@ python scripts/check_study.py                         # PASS / FAIL per check, e
 python scripts/raw_scores.py                          # the table; <root>/tables/raw_scores.csv
 ```
 
+* **Partitions.** `--partition` (training and PTQ jobs) and `--eval-partition` (evaluations; default `--partition`).
+  The default is the batch scripts' `normal`. On `debug` the time limits are at most 30 minutes and `--retries`
+  defaults to 12 (docs/quantization.md, section 9).
 * **Time limits.** Every job is a chain of `--retries` attempts (default 3): attempt k starts only if attempts
   1..k-1 did not succeed (`--dependency=afternotok`, `--kill-on-invalid-dep=yes`). `run_pack.sbatch` skips
   trained runs (`students/<run>/student.safetensors`) and resumes the others from their newest checkpoint
@@ -141,7 +144,14 @@ python scripts/raw_scores.py                          # the table; <root>/tables
   * *resumed* and *datasets*: information only.
 * **`raw_scores.py`**: one row per size, init, snapshot (step 0 / final) and seed, with a plain mean +- sd per
   group, next to the teacher, lmms-eval's Gemma 4, the blind control and the constant answers. Scores are
-  lmms-eval's headline metric per task (0-100); `~` marks a score on fewer questions than the full split.
+  lmms-eval's headline metric per task (0-100); `~` marks a score on fewer questions than the full split. Next to
+  the encoder's parameters, three columns come from the memory model (`docs/memory.md`), in the row's precision:
+  * the bytes of its weights;
+  * `peak`: the peak memory allocated over its operations, DroNet / DORY layer-wise;
+  * `resident`: all weights + the activation peak.
+
+  Both peaks are for the worst-case image of 280 tokens (`--memory_budget`), with attention as written
+  (`--memory_attention`).
 
 ## 6. Reading the results
 

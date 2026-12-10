@@ -12,6 +12,10 @@ floating-point activations), ``b`` in {2, 4, 8}. What it quantizes in a Gemma 4-
 * nothing else: the patch embedder, the norms, the attention softmax and its two matrix products stay in floating
   point, as in Google's tower (no attention scales in its checkpoint).
 
+With ``a8`` the int8 grid replaces Gemma 4's float clip of each linear (``use_clipped_linears: false``, as in Google's
+checkpoint); a weight-only format keeps the clip (its bounds are exported, bf16), so it differs from the floating-point
+model by its weights alone.
+
 Storage, exactly as transformers' ``QuantizedLinear(num_bits=b)`` loads it: ``weight`` int8 ``[out, in]`` (8 bits) or
 uint8 ``[out, ceil(in * b / 8)]`` with ``8 / b`` values per byte, the first in the lowest bits, each stored as
 ``value - min`` (int4 in [-8, 7] as 0..15, int2 in [-2, 1] as 0..3); ``weight_scale`` fp32 ``[out, 1]``;
@@ -29,6 +33,7 @@ from torch import nn
 FORMATS = ("w8a8", "w4a8", "w2a8", "w8", "w4", "w2")
 ACT_BITS = 8  # Google's executor quantizes activations to int8 (apply_srq's default)
 HEAD_BITS = 8
+CLIP_BUFFERS = ("input_min", "input_max", "output_min", "output_max")  # Gemma4ClippableLinear's float clip
 
 
 @dataclass(frozen=True)
@@ -124,8 +129,8 @@ def quant_targets(model: nn.Module, fmt: QuantFormat) -> list[tuple[str, nn.Modu
 
 def weight_bytes(model: nn.Module, fmt: QuantFormat | str) -> int | None:
     """Exact bytes of ``model``'s weights deployed in ``fmt`` (``None`` for a model without Gemma 4 clipped linears):
-    :func:`linear_bytes` per quantized linear, every other parameter in bf16; shared tensors once. Equal to the bytes of
-    a quantized export (tested)."""
+    :func:`linear_bytes` per quantized linear, every other parameter in bf16, and for a weight-only format the clip bounds
+    it keeps (bf16); shared tensors once. Equal to the bytes of a quantized export (tested)."""
     fmt = get_format(fmt) if isinstance(fmt, str) else fmt
     try:
         targets = quant_targets(model, fmt)
@@ -139,7 +144,11 @@ def weight_bytes(model: nn.Module, fmt: QuantFormat | str) -> int | None:
         seen.add(id(lin))
         total += linear_bytes(lin.in_features, lin.out_features, bits)
     quantized = {id(p) for _, holder, *_ in targets for p in (holder.head if holder is model else holder.linear).parameters()}
-    return total + sum(p.numel() * 2 for p in model.parameters() if id(p) not in quantized and p.is_floating_point())
+    total += sum(p.numel() * 2 for p in model.parameters() if id(p) not in quantized and p.is_floating_point())
+    if not fmt.quantizes_activations:  # a weight-only format keeps the float clip: its 4 bounds per linear, in bf16
+        total += sum(2 * w._buffers[b].numel() for _, w in clipped_linears(model) if getattr(w, "use_clipped_linears", False)
+                     for b in CLIP_BUFFERS if w._buffers.get(b) is not None)
+    return total
 
 
 def logical_parameters(model: nn.Module) -> int:

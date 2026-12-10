@@ -265,7 +265,7 @@ def quantize_student(student: nn.Module, fmt: QuantFormat | str, method: str, ba
             report["calibration"] = bq.calibrate_activations(student, batches, run)
         if w in ("gptq", "qronos"):
             report["optimisation"] = bq.optimise_weights(student, batches, run, w, device)
-        bq.finalize(student)
+        bq.finalize(student, fmt)
     return report
 
 

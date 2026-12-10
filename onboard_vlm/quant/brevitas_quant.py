@@ -281,11 +281,16 @@ def optimise_weights(model: nn.Module, batches: list[Any], run: Callable[[nn.Mod
     return {"method": method, "layer_groups": steps}
 
 
-def finalize(model: nn.Module) -> None:
-    """After calibration / weight optimisation: the int8 grid replaces the wrappers' clip ranges (Google's
-    ``use_clipped_linears: false``), so the model computes what its export computes."""
+def finalize(model: nn.Module, fmt: QuantFormat | str) -> None:
+    """After calibration / weight optimisation. With quantized activations (``a8``) the int8 grid replaces the wrappers'
+    clip ranges (Google's ``use_clipped_linears: false``). A weight-only format keeps them: nothing replaces the float
+    clip, so the model differs from the floating-point one by its weights alone (the clip bounds are exported). Either
+    way the model computes what its export computes."""
     from onboard_vlm.quant.google import _drop_clip
 
+    fmt = get_format(fmt) if isinstance(fmt, str) else fmt
+    if not fmt.quantizes_activations:
+        return
     for _, w in clipped_linears(model):
         if type(w.linear).__name__ == "FakeQuantLinear":
             _drop_clip(w)
@@ -391,4 +396,4 @@ def init_qat(model: nn.Module, fmt: QuantFormat | str, export_dir: str | None, w
                     set_act_scale(proxy, s)
                 elif s != 0.0:
                     raise ValueError(f"{name}: the export quantizes the {side} ({s}), {fmt.name} does not")
-    finalize(model)
+    finalize(model, fmt)

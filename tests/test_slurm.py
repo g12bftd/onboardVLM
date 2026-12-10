@@ -56,14 +56,15 @@ SEED0 = ["+experiment=lit/base", "teacher=gemma4_e2b", "input=full280", "objecti
 
 
 def _fake_slurm(tmp_path):
-    """sbatch / squeue stand-ins: sbatch records '<id> <job name> <dependency> <args>'; squeue lists every job as queued."""
+    """sbatch / squeue stand-ins: sbatch records '<id> <job name> <dependency> <args>' (and '<id> <every argument>' in
+    <log>.args); squeue lists every job as queued."""
     bin_ = tmp_path / "fakebin"
     bin_.mkdir(exist_ok=True)
     log = tmp_path / "submitted"
     (bin_ / "sbatch").write_text(f"""#!/bin/bash
 n=$(( $(wc -l < {log} 2>/dev/null || echo 0) + 101 )); name=""; dep="-"; rest=()
 for a in "$@"; do case "$a" in --job-name=*) name="${{a#*=}}" ;; --dependency=*) dep="${{a#*=}}" ;; --[a-z]*=*) ;; *) rest+=("$a") ;; esac; done
-echo "$n $name $dep ${{rest[*]}}" >> {log}; echo "$n;cluster"
+echo "$n $name $dep ${{rest[*]}}" >> {log}; echo "$n $*" >> {log}.args; echo "$n;cluster"
 """)
     (bin_ / "squeue").write_text(f"#!/bin/bash\n[ -f {log} ] && awk '{{print $1, $2}}' {log}; exit 0\n")
     for f in bin_.iterdir():
@@ -308,3 +309,41 @@ def test_ptq_study_jobs(tmp_path):
     ev = [j for n, j in jobs.items() if n.startswith("ovlm-eval-ptq") and "ptq-gptq-pct-c128" in j[3]]
     assert len(ev) == 1 and ev[0][2] == "afterany:" + ":".join(map(str, attempts[ptq[0][1]]))
     assert all(f"{P}L8_D384_x1-none-w4a8ptq-gptq-pct-c128_s{s}" in ev[0][3] for s in (0, 1)) and "--teacher_config gemma4_e2b " in ev[0][3]
+
+
+def test_debug_partition(tmp_path):
+    """--partition debug: PTQ (and training) jobs on debug, at most 30 minutes, 12 attempts each; --eval-partition: the
+    evaluations elsewhere with their own time limit. A width's students: one PTQ process per GPU, 4 per node job."""
+    _seed0_run(tmp_path)
+    bin_, log = _fake_slurm(tmp_path)
+    sizes = "2x256,4x256,8x256,12x256,16x256"
+    r = _launch(tmp_path, "--account", "x", "--study", "ptq", "--sizes", sizes, "--seeds", "0", "--formats", "w8a8", "--methods", "rtn-clip",
+                "--partition", "debug", "--eval-partition", "normal", "--evals", "lmms", "--lmms-tasks", "six", "--", "allow_missing_sources=true",
+                bin_=bin_)
+    assert r.returncode == 0, r.stderr
+    jobs, attempts = _jobs(log)
+    args = {int(ln.split(" ", 1)[0]): ln.split(" ", 1)[1] for ln in (tmp_path / "submitted.args").read_text().splitlines()}
+    ptq = sorted(n for n in jobs if n.startswith("ovlm-ptq-ptq"))
+    assert len(ptq) == 2  # 5 source runs: 4 + 1 GPUs
+    specs = [(tmp_path / "logs" / "packs" / f"{n}.txt").read_text().splitlines() for n in ptq]
+    assert sorted(len(x) for x in specs) == [1, 4] and {ln.split()[0] for x in specs for ln in x} == {
+        f"ptq-{P}L{z.split('x')[0]}_D256_x1-none_s0" for z in sizes.split(",")}
+    for n, ids in attempts.items():
+        part = "debug" if n.startswith(("ovlm-ptq", "ovlm-pack")) else "normal"
+        t = "00:30:00" if part == "debug" else ("24:00:00" if n.startswith("ovlm-eval") else None)
+        assert len(ids) == 12, n
+        for i in ids:
+            assert f"--partition={part} " in args[i] and (t is None or f"--time={t} " in args[i]), (n, args[i])
+    assert any(n.startswith("ovlm-eval-ptq") for n in attempts)
+    # every job on debug: the times are capped at 30 minutes, also the fixed ones (Google's W8A8 teacher check: 1 hour)
+    log.unlink()
+    (tmp_path / "submitted.args").unlink()
+    r = _launch(tmp_path, "--account", "x", "--study", "quant", "--sizes", "8x384", "--seeds", "0", "--partition", "debug", "--retries", "2",
+                "--evals", "lmms", "--lmms-tasks", "six", "--", "allow_missing_sources=true", bin_=bin_)
+    assert r.returncode == 0, r.stderr
+    lines = (tmp_path / "submitted.args").read_text().splitlines()
+    assert lines and all("--partition=debug " in ln and "--time=00:30:00 " in ln for ln in lines)
+    jobs, attempts = _jobs(log)
+    assert all(len(ids) == 2 for ids in attempts.values()) and any(n.startswith("ovlm-check-quant") for n in attempts)
+    r = _launch(tmp_path, "--study", "ptq_select", "--sizes", "4x256", "--partition", "debug", "--status")
+    assert r.returncode == 0 and "(00:30:00 on debug, 12 attempts, 1 source runs, one per GPU)" in r.stderr

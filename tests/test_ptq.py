@@ -144,7 +144,8 @@ def ptq_root(corpus, tmp_path_factory):
 
 def test_ptq_script_exports(ptq_root, corpus):
     """Four PTQ runs (w8a8 x rtn-clip / gptq-pct, w4 x rtn / gptq): last trajectory export + final export each, with
-    provenance; reproducible from ptq.json; finished outputs are skipped and PTQ runs are never sources."""
+    provenance; reproducible from ptq.json; finished outputs are skipped and PTQ runs are never sources; a final export
+    with the last trajectory export's weights gets its quantized model (copied)."""
     from onboard_vlm.students.io import load_student
 
     out, stdout = ptq_root
@@ -156,6 +157,9 @@ def test_ptq_script_exports(ptq_root, corpus):
         for d, sd in ((out / "trajectories" / t / "step_00000010", out / "trajectories" / RUN / "step_00000010"), (out / "students" / t, src)):
             info = json.load(open(d / "ptq.json"))
             assert info["source"] == str(sd) and (info["format"], info["method"]) == (fmt, method) and json.load(open(d / "trajectory.json")) == {"step": 10}
+            # the final export has the last trajectory export's weights: its quantized model, copied (not recomputed)
+            traj = out / "trajectories" / t / "step_00000010"
+            assert info.get("same_weights_as") == (str(traj) if d != traj else None)
             import hashlib
 
             assert info["source_sha256"] == hashlib.sha256((sd / "student.safetensors").read_bytes()).hexdigest()
@@ -170,7 +174,9 @@ def test_ptq_script_exports(ptq_root, corpus):
             assert info["versions"]["brevitas"] == "0.13.4" and info["used_calibration_images"] == ((fmt, method) != ("w4", "rtn"))
             m, cfg = load_student(str(d))
             assert cfg["quant"] == fmt and "load_teacher_weights" not in json.load(open(d / "student_config.json"))
-    assert "w8a8ptq-rtn-clip-c6-w8a8" not in stdout
+    assert "w8a8ptq-rtn-clip-c6-w8a8" not in stdout and stdout.count("source: copied)") == 4
+    order = [ln.split("[ptq] ", 1)[1].split(":")[0] for ln in stdout.splitlines() if ln.startswith("[ptq] ") and "trajectory export(s) + final" in ln]
+    assert order == [TARGETS[i] for i in sorted(range(len(PLAN)), key=lambda i: ("rtn", "mse", "gptq", "qronos").index(PLAN[i][1].split("-")[0]))]
     # reproducible: the same source, method and manifest give the same export
     from onboard_vlm.students.io import load_student as ls
 

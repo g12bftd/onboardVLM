@@ -119,9 +119,13 @@ def test_brevitas_model_and_googles_executor_are_identical(tiny_cfg, fmt, wscale
         elif act is not None:
             rep = bq.calibrate_activations(tower, batches, _run_tower)
             assert rep["batches"] == 3 and rep["activation_scales"] == 2 * 7 * 3
-        bq.finalize(tower)
-    assert not any(w.use_clipped_linears or hasattr(w, "input_min") for _, w in clipped_linears(tower))
+        bq.finalize(tower, fmt)
+    if act is None:  # weight-only: the float clip stays, and its bounds are exported (the model differs by its weights alone)
+        assert all(w.use_clipped_linears and all(hasattr(w, b) for b in CLIP_BUFFERS) for _, w in clipped_linears(tower))
+    else:  # the int8 grid replaces it, as in Google's W8A8 tower
+        assert not any(w.use_clipped_linears or hasattr(w, "input_min") for _, w in clipped_linears(tower))
     tensors = bq.export_tensors(tower)
+    assert all((f"{n}.{b}" in tensors) == (act is None) for n, _ in clipped_linears(tower) for b in CLIP_BUFFERS)
     bits = get_format(fmt).weight_bits
     for n, (s_in, s_out) in clip.items():
         assert tensors[f"{n}.weight"].dtype == (torch.int8 if bits == 8 else torch.uint8)
@@ -243,7 +247,10 @@ def test_ptq_export_is_the_quantized_model(ptq_exports, float_student, fmt, meth
     assert t[f"{k}.weight"].dtype == (torch.int8 if fmt.startswith("w8") else torch.uint8) and t["head.weight"].dtype == torch.int8  # 8-bit head
     assert (float(t[f"{k}.input_activation_scale"]) > 0) == a8 and (float(t["head.input_activation_scale"]) > 0) == a8
     assert float(t["head.output_activation_scale"]) == 0.0  # the head's output feeds the floating-point embed_vision
-    assert not any(n.endswith(CLIP_BUFFERS) for n in t)  # the int8 grid replaces the clip ranges
+    # a8: the int8 grid replaces the clip ranges (Google's tower); weight-only: the float clip stays, its bounds exported
+    clips = [n for n in t if n.endswith(CLIP_BUFFERS)]
+    assert (not clips) if a8 else len(clips) == 4 * 7 * 2 and all(t[n].dtype == torch.bfloat16 for n in clips)
+    assert all(w.use_clipped_linears != a8 for _, w in clipped_linears(r))
     qn = tuple(f"{n}." for n, m in r.named_modules() if type(m).__name__ == "QuantizedLinear")
     for n, v in t.items():  # Google's layout: integers and fp32 scales in the quantized linears, bf16 elsewhere
         if n.startswith(qn):

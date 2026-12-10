@@ -26,7 +26,10 @@ so ``scripts/trajectory_eval.py`` evaluates it like any run (Google's executor, 
 
 Methods: ``<weights>-<activations>`` (a8 formats) with weights rtn | mse | gptq | qronos and activations clip | pct |
 mse | max; weight-only formats (w8, w4, w2) take the weight part of each (``gptq-pct`` -> ``gptq``). Finished outputs
-are skipped; a run that is not trained yet is an error (exit 1) unless ``--skip_untrained``.
+are skipped (each is written atomically: an interrupted job loses at most the export in progress); a run that is not
+trained yet is an error (exit 1) unless ``--skip_untrained``. An export whose weights are byte-identical (sha256) to one
+already quantized with the same format and method (the final export is often the last trajectory export) is that
+quantized model: copied, not recomputed (``ptq.json``: ``same_weights_as``).
 
     python scripts/ptq.py --runs 'lit_e2b_it_full280_mse_mx0.0_lr0.001_L8_D384_x1-none_s*' --formats w8a8,w4a8 \\
         --methods rtn-clip,gptq-pct
@@ -229,6 +232,29 @@ def quantize_export(src: str, dst: str, fmt: str, method: str, batches: list[Any
     return info
 
 
+def reuse_export(prev: str, src: str, dst: str) -> dict[str, Any]:
+    """``src`` has the weights of the source of ``prev`` (an export of this format x method): ``dst`` is ``prev``'s
+    quantized model, with ``ptq.json`` naming ``src`` as its source (and ``prev`` as where it was computed)."""
+    info = json.load(open(os.path.join(prev, "ptq.json")))
+    h = sha256(os.path.join(src, "student.safetensors"))
+    if h != info["source_sha256"]:
+        raise ValueError(f"{src} does not have the weights {prev} was quantized from")
+    tmp = dst.rstrip("/") + ".tmp"
+    shutil.rmtree(tmp, ignore_errors=True)
+    os.makedirs(tmp)
+    for f in ("student.safetensors", "student_config.json", "student_stats.json"):
+        shutil.copy(os.path.join(prev, f), os.path.join(tmp, f))
+    if os.path.isfile(os.path.join(src, "trajectory.json")):
+        shutil.copy(os.path.join(src, "trajectory.json"), os.path.join(tmp, "trajectory.json"))
+    info.update({"source": os.path.abspath(src), "same_weights_as": os.path.abspath(prev), "seconds": 0.0})
+    with open(os.path.join(tmp, "ptq.json"), "w") as f:
+        json.dump(info, f, indent=1)
+    shutil.rmtree(dst, ignore_errors=True)
+    os.makedirs(os.path.dirname(os.path.abspath(dst)), exist_ok=True)
+    os.replace(tmp, dst)
+    return info
+
+
 def main() -> None:
     from onboard_vlm.quant import FORMATS
     from onboard_vlm.quant.ptq import DEFAULT_BUDGETS, DEFAULT_CALIB_IMAGES
@@ -254,7 +280,7 @@ def main() -> None:
     import torch
 
     from onboard_vlm.quant import get_format
-    from onboard_vlm.quant.ptq import calibration_batches, calibration_manifest, manifest_sha256, methods_for, training_mixture
+    from onboard_vlm.quant.ptq import WEIGHT_PART, calibration_batches, calibration_manifest, manifest_sha256, methods_for, training_mixture
     from onboard_vlm.utils.paths import project_env
 
     env = dict(os.environ) if a.root and a.corpus_root else project_env()
@@ -273,6 +299,9 @@ def main() -> None:
             plan += [(f, x) for x in methods_for(get_format(f), [m]) if (f, x) not in plan]
         except ValueError as e:
             p.error(str(e))
+    # cheapest first (rtn, mse, gptq, qronos; then by format): a job with a time limit (e.g. 30-minute debug nodes; its
+    # retries continue from the finished exports) does every cheaper export before one that may not fit in an attempt
+    plan.sort(key=lambda fm: WEIGHT_PART.index(fm[1].split("-")[0]))
     budgets = tuple(int(b) for b in a.calib_budgets.split(","))
     device = a.device or ("cuda" if torch.cuda.is_available() else "cpu")
     names = sorted(os.path.basename(d) for d in glob.glob(os.path.join(out, "trajectories", "*")))
@@ -326,13 +355,21 @@ def main() -> None:
             want = sorted({steps[0] if w == "first" else steps[-1] for w in a.steps.split(",") if steps and w in ("first", "last")})
         for fmt, method in plan:
             target = ptq_name(run, fmt, method, a.calib_images, a.calib_seed)
-            done = 0
+            done, made = 0, {}  # made: sha256 of a source's weights -> its quantized export (this format x method)
             for src in want + [final_src]:  # the final export last: students/<target> marks the PTQ run as complete
                 dst = os.path.join(out, "students", target) if src == final_src else os.path.join(out, "trajectories", target, os.path.basename(src))
+                h = sha256(os.path.join(src, "student.safetensors"))
                 if os.path.isfile(os.path.join(dst, "student.safetensors")):
                     done += 1
+                    made.setdefault(h, dst)
+                    continue
+                if h in made:  # the same weights as an export quantized above: the same quantized model
+                    reuse_export(made[h], src, dst)
+                    print(f"[ptq] {os.path.relpath(src, out)} -> {os.path.relpath(dst, out)} (the weights of {os.path.relpath(made[h], out)}'s "
+                          "source: copied)", flush=True)
                     continue
                 info = quantize_export(src, dst, fmt, method, batches, calib, device, val, teacher)
+                made[h] = dst
                 c, v = info["export_check"], info.get("val")
                 print(f"[ptq] {os.path.relpath(src, out)} -> {os.path.relpath(dst, out)} ({info['seconds']:.0f} s; export check: relative MSE "
                       f"{c['executor_vs_brevitas_relative_mse']:.1e}, {100 * c['exactly_equal_fraction']:.2f}% identical"

@@ -12,7 +12,18 @@ finished run, step <n> otherwise) and seed, with a
 plain mean +- sd over seeds after each group of more than one seed. No statistics beyond that (``scripts/lmms_stats.py``).
 Each score is lmms-eval's own headline metric of the task (``onboard_vlm/eval/suites.py``), read from its results
 file. ``~`` after a score: fewer questions than the full split (an ``--limit`` run); ``-``: not evaluated. ``params``:
-vision-encoder parameters of the export (``student_stats.json``; ``~`` = estimated from the size when missing).
+vision-encoder parameters of the export (``student_stats.json``, else the memory model of its ``student_config.json``;
+``~`` = estimated from the size when neither is there).
+
+Memory of the vision encoder in the row's precision (``S``; the teacher rows: bf16, Google's W8A8 tower), from the
+per-operation memory model (``onboard_vlm/memory_model.py``, ``docs/memory.md``; the architecture is read from the
+export's ``student_config.json``): ``weights`` = bytes of every stored tensor (bf16, or the format's packed integers,
+scales and, weight-only, Gemma 4's float clip bounds); ``peak`` = the peak memory allocated over the encoder's operations
+on the worst-case image of ``--memory_budget`` tokens (DroNet / DORY: each operation's inputs, outputs and weights and
+every tensor held across it; the weights of the other operations are not in memory); ``resident`` = every weight in
+memory + the activation peak (a runtime that loads the whole encoder). ``--memory_attention``: ``unfused`` (attention as
+the model writes it, the scores [H, N, N] materialised; default) or ``fused`` (flash attention). MiB = 2^20 bytes on
+screen, bytes in the CSV.
 
     python scripts/raw_scores.py                  # $ONBOARD_VLM_OUT (scripts/paths.sh, sourced or not); writes <root>/tables/raw_scores.csv
     python scripts/raw_scores.py --tasks six --prefix lit_e2b_it_full280_mse_mx0.0_
@@ -67,6 +78,8 @@ def main() -> None:
     p.add_argument("--teacher", default="e2b", help="trajectories/_teacher_<key> holds the teacher and blind references "
                    "(and _teacher_<key>_w8a8 Google's W8A8 teacher's)")
     p.add_argument("--csv", default=None, help="default: <root>/tables/raw_scores.csv")
+    p.add_argument("--memory_budget", type=int, default=280, help="token budget of the peak-memory columns (worst-case image)")
+    p.add_argument("--memory_attention", default="unfused", choices=("unfused", "per_head", "fused"), help="attention of the memory columns")
     a = p.parse_args()
     tasks = task_list(a.tasks)
     out_root = a.root or project_env()["ONBOARD_VLM_OUT"]
@@ -81,6 +94,7 @@ def main() -> None:
     rows = []
     TQ = os.path.join(out_root, "trajectories", f"_teacher_{a.teacher}_w8a8", "eval", "lmms")
     MOBILE = os.path.join(out_root, "lmms_eval", "control_full", f"gemma4_mobile_{a.teacher}")
+    TOWER = {"teacher": "fp", "teacher W8A8 (Google)": "w8a8", "Google on-device (mobile)": "w8a8", "teacher (lmms-eval gemma4)": "fp"}
     for name, d in (("teacher", os.path.join(T, "lmms")), ("teacher W8A8 (Google)", TQ), ("Google on-device (mobile)", MOBILE),
                     ("teacher (lmms-eval gemma4)", os.path.join(out_root, "lmms_eval", "control_full", "gemma4")),
                     ("blind (grey images)", os.path.join(T, "lmms_blind"))):
@@ -90,6 +104,7 @@ def main() -> None:
         if os.path.isdir(d):
             rows.append(row(1, f"always '{os.path.basename(d)}'", scores(d, tasks)))
     exact: dict[tuple[int, int], int] = {}  # (layers, width) -> parameters of the export
+    configs: dict[tuple[int, int], dict] = {}  # (layers, width) -> student_config.json of an export (the architecture)
     wbytes: dict[tuple[int, int, str], int] = {}  # (layers, width, bf16 | w8a8 | w4a8 | w2a8) -> bytes of the deployed weights
     # runs of either teacher precision: the W8A8 teacher's key is the teacher's + "_w8a8" (lit_e2b_it_w8a8_...)
     key = re.match(r"lit_([a-z0-9]+_it)_", a.prefix)
@@ -104,6 +119,10 @@ def main() -> None:
         steps = sorted(glob.glob(os.path.join(run, "step_*")))
         trained = os.path.isfile(os.path.join(out_root, "students", os.path.basename(run), "student.safetensors"))
         for i, st in enumerate(steps):
+            try:
+                configs.setdefault((int(L), int(D)), json.load(open(os.path.join(st, "student_config.json"))))
+            except (OSError, ValueError):
+                pass
             try:  # the same for every initialisation, seed and step of a size (shared weights counted once)
                 stats = json.load(open(os.path.join(st, "student_stats.json")))
                 exact.setdefault((int(L), int(D)), int(stats["parameters"]))
@@ -124,15 +143,54 @@ def main() -> None:
         return int(L), int(D)
 
     def params(model: str) -> int:
+        """student_stats.json's, else the memory model's (exact, from an export's config), else an estimate."""
         L, D = size(model)
-        return exact.get((L, D), 16 * L * D * D + 2 * 10240 * D + 768 * D)  # estimate: blocks + position table + patch embedding
+        if (L, D) in exact:
+            return exact[L, D]
+        m = memory((L, D), "fp")
+        return m["params"] if m else 16 * L * D * D + 2 * 10240 * D + 768 * D  # estimate: blocks + position table + patch embedding
+
+    def params_known(model: str) -> bool:
+        return size(model) in exact or spec(size(model)) is not None
+
+    from onboard_vlm import memory_model as mm
+
+    n_patches = mm.max_patches(a.memory_budget)
+    specs: dict = {}
+
+    def spec(key):
+        """The architecture of a size (``(layers, width)``) or of the teacher (``"teacher"``), from an export's config;
+        ``None`` when no export of it has one (or its teacher's config is not available)."""
+        if key not in specs:
+            specs[key] = None
+            cfg = configs.get(key) if key != "teacher" else next(iter(configs.values()), None)
+            try:
+                if cfg is not None:
+                    specs[key] = mm.teacher_spec(cfg) if key == "teacher" else mm.spec_from_config(cfg)
+            except Exception as e:  # never fail the table over a statistic: the memory columns stay empty
+                print(f"[raw_scores] no memory model for {key}: {e!r}"[:300], file=sys.stderr)
+        return specs[key]
+
+    memo: dict = {}
+
+    def memory(key, prec: str) -> dict | None:
+        """Weights, peak (layer-wise) and resident peak (bytes), and the parameters, of an encoder in a precision."""
+        sp = spec(key)
+        if sp is None:
+            return None
+        if (key, prec) not in memo:
+            g = mm.vit_graph(sp, prec, n_patches, a.memory_attention)
+            u, res = g.analyse("layer"), g.analyse("resident")
+            memo[key, prec] = {"weights": u["weight_bytes"], "peak": u["peak_bytes"], "resident": res["peak_bytes"], "params": u["parameters"]}
+        return memo[key, prec]
 
     def weights(r: dict) -> int | None:
-        """Bytes of the deployed weights: bf16 (2 bytes per parameter) or the quantized format (student_stats.json; a
-        weight-only format stores what its a8 counterpart does, with zero activation scales)."""
-        if r["S"] == "fp":
-            return wbytes.get((*size(r["model"]), "bf16"), 2 * params(r["model"]) if size(r["model"]) in exact else None)
-        return wbytes.get((*size(r["model"]), r["S"] if r["S"].endswith("a8") else r["S"] + "a8"))
+        """Bytes of the deployed weights in the row's precision (the memory model; without an export's config:
+        student_stats.json's ``weight_bytes``, 2 bytes per parameter for bf16)."""
+        m = memory(size(r["model"]), r["S"])
+        if m is not None:
+            return m["weights"]
+        return wbytes.get((*size(r["model"]), "bf16" if r["S"] == "fp" else r["S"]))
 
     order = {"step 0": 0, "final": 2}
     prec = {"fp": 0, **{f: i + 1 for i, f in enumerate(FORMATS)}}
@@ -140,26 +198,32 @@ def main() -> None:
     rows.sort(key=lambda r: (0,) if r["g"] == 0 else (1, r["model"]) if r["g"] == 1 else
               (2, -params(r["model"]), meth[r["M"]], r["model"], r["init"], prec[r["T"]], prec[r["S"]], r["Q"], order.get(r["snap"], 1),
                int(r["snap"].split()[-1]) if r["snap"].startswith("step ") else 0, int(r["seed"])))
-    head = (f"{'model':<27}{'params':>8}{'weights':>10}  {'init':<8}{'T':<5}{'S':<5}{'Q':<16}{'M':<8} {'snapshot':<12}{'seed':>4} "
+    head = (f"{'model':<27}{'params':>8}{'weights':>10}{'peak':>9}{'resident':>9}  {'init':<8}{'T':<5}{'S':<5}{'Q':<16}{'M':<8} {'snapshot':<12}{'seed':>4} "
             + "".join(f"{SHORT.get(t, t)[:9]:>10}" for t in tasks))
     print("raw lmms-eval scores (0-100); '-' = not evaluated, '~' after a score = fewer questions than the full split")
     print("T: teacher precision (fp; w8a8 = Google's W8A8 teacher); S / Q: student precision (fp, or the format of its PTQ) / "
           "PTQ method (scripts/ptq.py);")
     print("M: training method (bp = backpropagation, mezo, mezo-nh = MeZO on norms + head, ridge = closed-form head); "
           "weights: deployed bytes in MiB (bf16, or the quantized format)")
+    print(f"peak: peak memory allocated by the vision encoder in MiB (every live tensor + the running operation's weights: DroNet / DORY; "
+          f"docs/memory.md); resident: all weights + the activation peak; worst-case image of {a.memory_budget} tokens ({n_patches} patches), "
+          f"attention {a.memory_attention}")
     print(head)
     out = []
     for i, r in enumerate(rows):
         g, sc = r["g"], r["sc"]
         if i == 0 or g != rows[i - 1]["g"]:
             print("-" * len(head))
-        p_ = f"{'' if size(r['model']) in exact else '~'}{params(r['model']) / 1e6:.1f}M" if g == 2 else ""
-        wb = weights(r) if g == 2 else None
+        mem = memory(size(r["model"]), r["S"]) if g == 2 else memory("teacher", TOWER[r["model"]]) if r["model"] in TOWER else None
+        p_ = f"{'' if params_known(r['model']) else '~'}{params(r['model']) / 1e6:.1f}M" if g == 2 else f"{mem['params'] / 1e6:.1f}M" if mem else ""
+        wb = weights(r) if g == 2 else mem["weights"] if mem else None
         cells = "".join(f"{'-':>10}" if t not in sc else f"{sc[t][0]:>9.1f}" + ("~" if sc[t][1] and sc[t][2] and sc[t][1] < sc[t][2] else " ")
                         for t in tasks)
         w_ = f"{wb / 2**20:.1f}" if wb else ("?" if g == 2 else "")
-        print(f"{r['model']:<27}{p_:>8}{w_:>10}  {r['init']:<8}{r['T']:<5}{r['S']:<5}{r['Q']:<16}{r['M']:<8} {r['snap']:<12}{r['seed']:>4} {cells}")
-        out.append({"model": r["model"], "params": params(r["model"]) if g == 2 else "", "weight_bytes": wb or "", "init": r["init"],
+        pk = [f"{mem[k] / 2**20:.1f}" if mem else ("?" if g == 2 else "") for k in ("peak", "resident")]
+        print(f"{r['model']:<27}{p_:>8}{w_:>10}{pk[0]:>9}{pk[1]:>9}  {r['init']:<8}{r['T']:<5}{r['S']:<5}{r['Q']:<16}{r['M']:<8} {r['snap']:<12}{r['seed']:>4} {cells}")
+        out.append({"model": r["model"], "params": params(r["model"]) if g == 2 else mem["params"] if mem else "", "weight_bytes": wb or "",
+                    "peak_bytes": mem["peak"] if mem else "", "resident_peak_bytes": mem["resident"] if mem else "", "init": r["init"],
                     "teacher_precision": r["T"], "student_precision": r["S"], "ptq_method": r["Q"], "method": r["M"], "snapshot": r["snap"],
                     "seed": r["seed"],
                     **{t: round(sc[t][0], 2) if t in sc else "" for t in tasks},
@@ -170,7 +234,7 @@ def main() -> None:
             if len(reps) > 1:
                 cells = "".join((f"{statistics.mean(x[t][0] for x in reps):.1f}±{statistics.stdev(x[t][0] for x in reps):.1f}".rjust(9) + " ")
                                 if all(t in x for x in reps) else f"{'-':>10}" for t in tasks)
-                print(f"{'':<27}{'':>8}{'':>10}  {'':<8}{'':<5}{'':<5}{'':<16}{'':<8} {'mean ± sd':<12}{len(reps):>4} {cells}")
+                print(f"{'':<27}{'':>8}{'':>10}{'':>9}{'':>9}  {'':<8}{'':<5}{'':<5}{'':<16}{'':<8} {'mean ± sd':<12}{len(reps):>4} {cells}")
     path = a.csv or os.path.join(out_root, "tables", "raw_scores.csv")
     os.makedirs(os.path.dirname(os.path.abspath(path)), exist_ok=True)
     with open(path, "w", newline="") as f:

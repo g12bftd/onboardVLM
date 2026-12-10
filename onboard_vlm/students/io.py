@@ -6,8 +6,9 @@ bf16 rest): exactly the deployed tensors, and loaded into Google's executor (tra
 fp32) by :func:`load_student`.
 
 ``student_stats.json``: parameters (of the architecture: a quantized linear counts ``in x out``), GMACs per 280-token
-frame and the exact bytes of the deployed weights (``weight_bytes``: bf16, and every ``a8`` format for Gemma 4-architecture
-students; weight-only formats store the same tensors with zero activation scales, hence the same bytes).
+frame and the exact bytes of the deployed weights (``weight_bytes``: ``bf16`` = 2 bytes per parameter, and every format
+of ``onboard_vlm/quant/formats.py`` for Gemma 4-architecture students: what that format's export stores; a weight-only
+format also keeps Gemma 4's float clip bounds). Peak memory: ``onboard_vlm/memory_model.py``.
 """
 
 from __future__ import annotations
@@ -57,7 +58,7 @@ def save_student(directory: str, student: nn.Module, config: dict[str, Any]) -> 
         stats["quant"] = quant
         stats["deployed_bytes"] = sum(t.numel() * t.element_size() for t in state.values())
     try:  # exact bytes of the deployed weights: bf16, and Google's formats (onboard_vlm/quant/formats.py)
-        stats["weight_bytes"] = {"bf16": n * 2, **{f: weight_bytes(student, f) for f in FORMATS if f.endswith("a8")}}
+        stats["weight_bytes"] = {"bf16": n * 2, **{f: weight_bytes(student, f) for f in FORMATS}}
     except Exception as e:  # never fail an export over a statistic
         stats["weight_bytes_error"] = repr(e)[:200]
     try:  # compute per image, for accuracy-vs-cost plots (a 4:3 frame at 280 tokens, Gemma 4's default budget)

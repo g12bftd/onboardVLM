@@ -56,7 +56,9 @@ def test_w8a8_and_bf16_bytes_are_googles():
     int8_weights = 16 * (4 * 768 * 768 + 3 * 768 * 3072)
     assert weight_bytes(tower, "w4a8") == GOOGLE_W8A8_TOWER - int8_weights // 2
     assert weight_bytes(tower, "w2a8") == GOOGLE_W8A8_TOWER - 3 * int8_weights // 4
-    assert weight_bytes(tower, "w4") == weight_bytes(tower, "w4a8")  # the same tensors (activation scales 0)
+    # the same tensors (activation scales 0) plus the float clip a weight-only format keeps: 448 bounds, bf16, as in
+    # Google's bf16 tower
+    assert weight_bytes(tower, "w4") == weight_bytes(tower, "w4a8") + 448 * 2
 
 
 @pytest.fixture(scope="module")

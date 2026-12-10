@@ -18,7 +18,7 @@ import torch
 from torch import nn
 
 from onboard_vlm.quant.exact import run_in_exact_fp32
-from onboard_vlm.quant.formats import QuantFormat, get_format, quant_targets
+from onboard_vlm.quant.formats import CLIP_BUFFERS, QuantFormat, get_format, quant_targets
 from onboard_vlm.utils.logging import get_logger
 
 log = get_logger(__name__)
@@ -28,7 +28,6 @@ QAT_MOBILE: dict[str, tuple[str, str]] = {
     "google/gemma-4-E2B-it": ("google/gemma-4-E2B-it-qat-mobile-transformers", "dd693ff40353f057ca5f07e945ad867f4afbf2ec"),
     "google/gemma-4-E4B-it": ("google/gemma-4-E4B-it-qat-mobile-transformers", "8e3ac78f1a4a97c19f5f194ab362a2206f71d961"),
 }
-CLIP_BUFFERS = ("input_min", "input_max", "output_min", "output_max")
 
 
 def _drop_clip(wrapper: nn.Module) -> None:
@@ -60,7 +59,7 @@ def to_executor(model: nn.Module, fmt: QuantFormat | str) -> list[str]:
             q.requires_grad_(False)
             done[id(lin)] = q
         setattr(holder, attr, done[id(lin)])
-        if holder is not model:
+        if holder is not model and fmt.quantizes_activations:  # weight-only: the float clip stays (its bounds are exported)
             _drop_clip(holder)
         names.append(name)
     return names
