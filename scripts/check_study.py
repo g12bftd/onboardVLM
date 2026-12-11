@@ -59,12 +59,37 @@ default ``--zo-lr``) and the closed-form ridge head (``-ridge``):
               stream; its LM-space error before / after the fit (INFO, ridge_head.json of the final export);
 * complete    every run trained and its final export evaluated on every task.
 
+``--study qat`` checks quantization-aware distillation from the floating-point student (``submit_shrink_study.sh --study
+qat``; onboard_vlm/quant/qat.py), at ``--sizes`` (default 12x384,16x384,12x512,16x512) x ``--formats``:
+
+* recipe      every QAT run was trained with the configuration of the floating-point run of its size (seed 0) but for
+              seed, name and the student's precision, which is the one in its name, from the floating-point student;
+* calibration every QAT run's activation scales were initialised on the same images (``qat_calibration.json``: one
+              manifest, from the training split), and these are the images PTQ calibrated on (the ``ptq.json`` of the
+              source runs' PTQ exports calibrated on as many images, with the same seed and budgets, where there are
+              any); how many scales were capped (INFO);
+* complete    every QAT run trained and its final export evaluated on every task.
+
+``--study loop`` checks the looped students (``submit_shrink_study.sh --study loop``; docs/looped.md) at effective sizes
+``--sizes`` (default 12x384,16x384,12x512,16x512) with blocks of ``--loop-blocks`` (default 2,4) distinct layers:
+
+* step 0      a looped student is the same for every seed at step 0, and it is the untied student of its block's depth
+              (k layers, seed 0) looped: every tensor of layer j is that student's layer j mod k (norms included), every
+              other tensor is the same;
+* recipe      every looped run was trained with the configuration of the untied run of its depth and width (seed 0) but
+              for seed, name and the sharing (share_every, share_pattern);
+* params      the parameters of the looped student, the untied one of the same depth (same compute) and of its block's
+              depth (same weights) (INFO);
+* complete    every looped run and its baselines trained and their final exports evaluated on every task.
+
     python scripts/check_study.py                 # $ONBOARD_VLM_OUT (scripts/paths.sh, sourced or not); the 20-size grid, seeds 0-2, both inits
     python scripts/check_study.py --depths 8 --widths 384 --seeds 0,1,2 --inits teacher
     python scripts/check_study.py --study quant --sizes 16x768,12x512,8x384,4x256
     python scripts/check_study.py --study ptq_select --sizes 16x768,12x512,8x384,4x256 --seeds 0
     python scripts/check_study.py --study ptq --sizes 8x384 --formats w4a8 --methods gptq-pct
     python scripts/check_study.py --study zo --sizes 12x512,8x384,4x256 --zo-lr 0.0001
+    python scripts/check_study.py --study qat --sizes 12x384,16x384,12x512,16x512 --seeds 0
+    python scripts/check_study.py --study loop --sizes 12x384,16x384,12x512,16x512 --loop-blocks 2,4
 """
 
 from __future__ import annotations
@@ -91,7 +116,10 @@ QUANT_IGNORED = {"teacher.key", "teacher.quant"}  # what the teacher-precision c
 ZO_IGNORED = {"task.optimizer.method", "task.optimizer.name", "task.optimizer.zo_params", "task.optimizer.lr", "trainer.gradient_clip_val",
               "trainer.check_val_every_n_epoch", "trainer.val_check_interval", "callbacks.trajectory.fractions"}  # what a method changes
 ZO_METHODS = {"": ("backprop", None), "-mezo": ("mezo", "all"), "-mezonh": ("mezo", "norms_head"), "-ridge": ("ridge_head", None)}
-DEFAULTS = {"student.quant": "none"}  # keys added after earlier runs were trained: their value then
+DEFAULTS = {"student.quant": "none", "student.share_pattern": "consecutive", "student.qat_from": "export",
+            "student.quant_calib_images": 512}  # keys added after earlier runs were trained: their value then
+QAT_IGNORED = {"student.quant", "student.qat_from"}  # what QAT from float changes
+LOOP_IGNORED = {"student.share_every", "student.share_pattern"}  # what looping changes
 TEACHERS = ("fp", "w8a8")  # the teacher precisions of --study quant
 PTQ_FORMATS, PTQ_METHODS = "w8a8,w4a8,w2a8,w8,w4,w2", "rtn-clip,rtn-pct,mse-pct,gptq-pct,qronos-pct"  # submit_shrink_study.sh's ptq_select defaults
 RESULTS: list[str] = []
@@ -195,10 +223,11 @@ def main() -> None:
     p.add_argument("--seeds", default="0,1,2")
     p.add_argument("--inits", default="teacher,random")
     p.add_argument("--teacher", default="e2b")
-    p.add_argument("--study", default="grid", choices=["grid", "quant", "ptq_select", "ptq", "zo"])
-    p.add_argument("--sizes", default=None, help="--study quant / ptq / zo: <layers>x<width>, comma-separated, or grid (--depths x --widths) "
-                   "(default 16x768,12x512,8x384,4x256 / 12x512,8x384,4x256)")
-    p.add_argument("--formats", default=None, help=f"--study ptq / ptq_select: formats (ptq_select default {PTQ_FORMATS})")
+    p.add_argument("--study", default="grid", choices=["grid", "quant", "ptq_select", "ptq", "zo", "qat", "loop"])
+    p.add_argument("--sizes", default=None, help="--study quant / ptq / zo / qat / loop: <layers>x<width>, comma-separated, or grid (--depths x "
+                   "--widths) (default 16x768,12x512,8x384,4x256; zo 12x512,8x384,4x256; qat / loop 12x384,16x384,12x512,16x512)")
+    p.add_argument("--formats", default=None, help=f"--study ptq / ptq_select / qat: formats (ptq_select / qat default {PTQ_FORMATS})")
+    p.add_argument("--loop-blocks", default="2,4", help="--study loop: distinct layers of the looped blocks, as given to the launcher")
     p.add_argument("--methods", default=None, help=f"--study ptq / ptq_select: PTQ methods (ptq_select default {PTQ_METHODS})")
     p.add_argument("--calib-images", type=int, default=512, help="--study ptq / ptq_select: as given to the launcher")
     p.add_argument("--calib-seed", type=int, default=0, help="--study ptq / ptq_select: as given to the launcher")
@@ -206,7 +235,8 @@ def main() -> None:
     p.add_argument("--zo-lr-nh", default=None, help="--study zo: MeZO's learning rate for norms + head (default --zo-lr)")
     p.add_argument("--tag", default="onboard_vlm", help="logger name (config tag): <root>/logs/<tag>/<run>/metrics.csv")
     a = p.parse_args()
-    a.sizes = a.sizes or ("12x512,8x384,4x256" if a.study == "zo" else "16x768,12x512,8x384,4x256")
+    a.sizes = a.sizes or {"zo": "12x512,8x384,4x256", "qat": "12x384,16x384,12x512,16x512", "loop": "12x384,16x384,12x512,16x512"}.get(
+        a.study, "16x768,12x512,8x384,4x256")
     if a.sizes == "grid":
         a.sizes = ",".join(f"{L}x{D}" for D in a.widths.split(",") for L in a.depths.split(","))
     if a.study == "ptq" and not (a.formats and a.methods):
@@ -221,8 +251,9 @@ def main() -> None:
     seeds = [int(s) for s in a.seeds.split(",")]
     sizes = [(int(L), int(D)) for L in a.depths.split(",") for D in a.widths.split(",")]
     teacher = os.path.join(out, "trajectories", f"_teacher_{a.teacher}", "eval", "lmms")
-    if a.study in ("quant", "ptq_select", "ptq", "zo"):
-        {"quant": quant_checks, "ptq_select": ptq_checks, "ptq": ptq_checks, "zo": zo_checks}[a.study](a, out, tasks, seeds)
+    if a.study in ("quant", "ptq_select", "ptq", "zo", "qat", "loop"):
+        {"quant": quant_checks, "ptq_select": ptq_checks, "ptq": ptq_checks, "zo": zo_checks, "qat": qat_checks, "loop": loop_checks}[a.study](
+            a, out, tasks, seeds)
         n_fail = RESULTS.count("FAIL")
         print(f"\n{RESULTS.count('PASS')} passed, {n_fail} failed")
         sys.exit(1 if n_fail else 0)
@@ -611,6 +642,166 @@ def zo_checks(a, out: str, tasks: list[str], seeds: list[int]) -> None:
     report("PASS" if not todo else "FAIL", "complete", f"{n - len({x.split(':')[0].split('/')[0] for x in todo})} of {n} runs trained and evaluated"
            + ("" if not todo else ": missing " + "; ".join(todo[:12]) + (f"; ... ({len(todo)} in all)" if len(todo) > 12 else "")))
     report("INFO", "resumed", f"{len(resumed)} run(s) resumed from a checkpoint" + (f": {', '.join(resumed)}" if resumed else ""))
+
+
+
+def _complete(out: str, runs: list[str], tasks: list[str]) -> None:
+    """``complete`` and ``resumed``: every run of ``runs`` trained and its final export evaluated on every task."""
+    todo, resumed = [], []
+    for r in runs:
+        if not os.path.isfile(os.path.join(out, "students", r, "student.safetensors")):
+            todo.append(f"{r}: not trained")
+            continue
+        for d in sorted(glob.glob(os.path.join(out, "trajectories", r, "step_*")))[-1:]:
+            bad = missing_tasks(d, tasks)
+            if bad:
+                todo.append(f"{r}/{os.path.basename(d)}: {', '.join(bad)}")
+        ov = os.path.join(out, "hydra", "distill", r, ".hydra", "overrides.yaml")
+        if os.path.isfile(ov) and "resume_ckpt=" in open(ov).read():
+            resumed.append(r)
+    n = len(runs)
+    report("PASS" if not todo else "FAIL", "complete", f"{n - len({x.split(':')[0].split('/')[0] for x in todo})} of {n} runs trained and evaluated"
+           + ("" if not todo else ": missing " + "; ".join(todo[:12]) + (f"; ... ({len(todo)} in all)" if len(todo) > 12 else "")))
+    report("INFO", "resumed", f"{len(resumed)} run(s) resumed from a checkpoint" + (f": {', '.join(resumed)}" if resumed else ""))
+
+
+def qat_checks(a, out: str, tasks: list[str], seeds: list[int]) -> None:
+    """The checks of quantization-aware distillation from the floating-point student (module docstring)."""
+    import yaml
+
+    sizes = [tuple(int(x) for x in z.split("x")) for z in a.sizes.split(",")]
+    fmts = a.formats.split(",")
+    logs = os.path.join(out, "logs", a.tag)
+
+    def src(L: int, D: int, s: int) -> str:
+        return f"{a.prefix}L{L}_D{D}_x1-none_s{s}"
+
+    def run(L: int, D: int, fmt: str, s: int) -> str:
+        return f"{a.prefix}L{L}_D{D}_x1-none-{fmt}qat_s{s}"
+
+    sets: dict[tuple, list[str]] = {}
+    runs = []
+    for L, D in sizes:
+        ref = os.path.join(out, "hydra", "distill", src(L, D, 0), ".hydra", "config.yaml")
+        ptq_sha: dict[tuple, set[str]] = {}  # the PTQ exports of this size's sources: (images, seed, budgets) -> calibration manifests
+        for s in seeds:
+            for j in glob.glob(os.path.join(out, "students", src(L, D, s)[: -len(f"_s{s}")] + "-w*ptq-*_s" + str(s), "ptq.json")):
+                try:
+                    cal = json.load(open(j))["calibration"]
+                    ptq_sha.setdefault((cal["images"], cal["seed"], tuple(cal["budgets"])), set()).add(cal["manifest_sha256"])
+                except (OSError, ValueError, KeyError, TypeError):
+                    pass
+        for fmt in fmts:
+            for s in seeds:
+                r = run(L, D, fmt, s)
+                runs.append(r)
+                f = os.path.join(out, "hydra", "distill", r, ".hydra", "config.yaml")
+                if os.path.isfile(f):
+                    st = (yaml.safe_load(open(f)).get("student") or {})
+                    diff = recipe_diff(ref, f, IGNORED | QAT_IGNORED) if os.path.isfile(ref) else []
+                    if (st.get("quant"), st.get("qat_from")) != (fmt, "float"):
+                        diff.insert(0, f"student {st.get('quant')} from {st.get('qat_from')} instead of {fmt} from float")
+                    report("PASS" if not diff else "FAIL", "recipe", f"{r}: " + (f"{fmt} QAT from float, otherwise the floating-point recipe"
+                           + ("" if os.path.isfile(ref) else f" (no config of {src(L, D, 0)} to compare with)") if not diff else "; ".join(diff)))
+                c = os.path.join(logs, r, "qat_calibration.json")
+                if not os.path.isfile(c):
+                    if os.path.isfile(f):
+                        report("FAIL", "calibration", f"{r}: no {os.path.relpath(c, out)} (written when its training started)")
+                    continue
+                rep = json.load(open(c))
+                ci = rep.get("calibration_images") or {}
+                key = (ci.get("manifest_sha256"), ci.get("split"), ci.get("images"), ci.get("seed"))
+                if rep.get("activation_scales"):
+                    sets.setdefault(key, []).append(r)
+                    ptq = ptq_sha.get((ci.get("images"), ci.get("seed"), tuple(ci.get("budgets") or ())))
+                    if ptq:  # PTQ exports of its size calibrated on as many images, with the same seed and budgets
+                        same = ptq == {key[0]}
+                        report("PASS" if same else "FAIL", "calibration", f"{r}: " + ("the images" if same else "NOT the images")
+                               + f" its size's PTQ exports were calibrated on ({ci.get('images')} images, manifest {str(key[0])[:12]})")
+                    else:
+                        report("INFO", "calibration", f"{r}: no PTQ export of {L}x{D} calibrated on {ci.get('images')} images (seed "
+                               f"{ci.get('seed')}, budgets {ci.get('budgets')}) to compare the images with")
+                    cal = rep.get("calibration") or {}
+                    report("INFO", "calibration", f"{r}: {cal.get('activation_scales')} activation scales from {cal.get('batches')} images, "
+                           f"{cal.get('capped_at_clip_scale')} capped at the clip scale")
+    for (sha, split, k, seed), rs in sets.items():
+        report("PASS" if split == "train" and len(sets) == 1 else "FAIL", "calibration",
+               f"{len(rs)} QAT run(s): {k} {split} images (seed {seed}, manifest {str(sha)[:12]})" + ("" if len(sets) == 1 else "; MORE THAN ONE SET"))
+    _complete(out, runs, tasks)
+
+
+def loop_checks(a, out: str, tasks: list[str], seeds: list[int]) -> None:
+    """The checks of the looped students (module docstring)."""
+    from safetensors import safe_open
+
+    sizes = [tuple(int(x) for x in z.split("x")) for z in a.sizes.split(",")]
+    blocks = [int(k) for k in a.loop_blocks.split(",")]
+
+    def untied(L: int, D: int, s: int) -> str:
+        return f"{a.prefix}L{L}_D{D}_x1-none_s{s}"
+
+    def loop(L: int, D: int, k: int, s: int) -> str:
+        return f"{a.prefix}L{L}_D{D}_x{L // k}-none-loop_s{s}"
+
+    def step0(r: str) -> str:
+        return os.path.join(out, "trajectories", r, "step_00000000", "student.safetensors")
+
+    def params(r: str) -> int | None:
+        try:
+            return int(json.load(open(os.path.join(out, "students", r, "student_stats.json")))["parameters"])
+        except (OSError, ValueError, KeyError):
+            return None
+
+    runs = []
+    rx = re.compile(r"^(encoder\.encoder\.layers\.)(\d+)(\..*)$")
+    for L, D in sizes:
+        ref = os.path.join(out, "hydra", "distill", untied(L, D, 0), ".hydra", "config.yaml")
+        for s in seeds:
+            if untied(L, D, s) not in runs:
+                runs.append(untied(L, D, s))
+        for k in blocks:
+            if k >= L or L % k:
+                continue
+            for s in seeds:
+                for r in (untied(k, D, s),):
+                    if r not in runs:
+                        runs.append(r)
+                runs.append(loop(L, D, k, s))
+            # step 0: the same for every seed, and the untied k-layer student looped
+            have = [s for s in seeds if os.path.isfile(step0(loop(L, D, k, s)))]
+            if len(have) > 1:
+                same = len({sha256(step0(loop(L, D, k, s))) for s in have}) == 1
+                report("PASS" if same else "FAIL", "step 0", f"{L}x{D} looped {k} x {L // k}: seeds {have} {'identical' if same else 'DIFFER'}")
+            base = step0(untied(k, D, 0))
+            if have and os.path.isfile(base):
+                with safe_open(step0(loop(L, D, k, have[0])), "pt") as fl, safe_open(base, "pt") as fb:
+                    bad, n = [], 0
+                    for name in fl.keys():
+                        m = rx.match(name)
+                        other = f"{m.group(1)}{int(m.group(2)) % k}{m.group(3)}" if m else name
+                        n += 1
+                        if other not in fb.keys() or not fl.get_tensor(name).equal(fb.get_tensor(other)):
+                            bad.append(name)
+                report("PASS" if not bad else "FAIL", "step 0", f"{loop(L, D, k, have[0])}: " + (f"all {n} tensors are {untied(k, D, 0)}'s at step 0, "
+                       f"layer j as its layer j mod {k}" if not bad else f"{len(bad)} of {n} tensors are not {untied(k, D, 0)}'s, e.g. {bad[:3]}"))
+            # recipe: the untied run of the same depth and width, but for the sharing
+            for s in seeds:
+                r = loop(L, D, k, s)
+                f = os.path.join(out, "hydra", "distill", r, ".hydra", "config.yaml")
+                if not os.path.isfile(f):
+                    continue
+                import yaml
+
+                st = yaml.safe_load(open(f)).get("student") or {}
+                diff = recipe_diff(ref, f, IGNORED | LOOP_IGNORED) if os.path.isfile(ref) else []
+                if (st.get("share_pattern"), int(st.get("share_every", 1)), st.get("share_transform")) != ("cycle", L // k, "none"):
+                    diff.insert(0, f"sharing {st.get('share_pattern')} x{st.get('share_every')} {st.get('share_transform')} instead of cycle x{L // k} none")
+                report("PASS" if not diff else "FAIL", "recipe", f"{r}: " + (f"a block of {k} layers looped {L // k} times, otherwise the recipe of "
+                       f"{untied(L, D, 0)}" + ("" if os.path.isfile(ref) else " (no config to compare with)") if not diff else "; ".join(diff)))
+            p = {n: params(n) for n in (loop(L, D, k, 0), untied(L, D, 0), untied(k, D, 0))}
+            report("INFO", "params", f"{L}x{D} looped {k} x {L // k}: " + ", ".join(f"{n.removeprefix(a.prefix)} {v / 1e6:.2f}M" if v else
+                                                                               f"{n.removeprefix(a.prefix)} ?" for n, v in p.items()))
+    _complete(out, runs, tasks)
 
 
 if __name__ == "__main__":

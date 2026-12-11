@@ -152,3 +152,106 @@ def test_weight_multiplexing_shares_weights_and_starts_as_the_shared_teacher(tmp
         torch.testing.assert_close(run(back.eval()), out)
         assert back.encoder.encoder.layers[1].mlp is back.encoder.encoder.layers[0].mlp
         assert json.load(open(tmp_path / "mx" / "student_stats.json"))["parameters"] == m.unique_parameters()
+
+
+def _unrolled(student, times):
+    """``student`` with its encoder layers applied ``times`` times in turn (the same modules: a reference for a looped
+    student built without any sharing code)."""
+    import copy
+
+    from torch import nn
+
+    u = copy.deepcopy(student)
+    enc = u.encoder.encoder
+    k = len(enc.layers)
+    enc.layers = nn.ModuleList([enc.layers[j % k] for j in range(k * times)])
+    enc.config.num_hidden_layers = k * times
+    return u
+
+
+@pytest.mark.parametrize("L,s", [(4, 2), (8, 2), (8, 4), (3, 3)])  # k = 2, 4 (= the teacher's depth), 2, 1 (Universal Transformer)
+def test_looped_student_is_the_untied_block_applied_again(L, s, tmp_path):
+    """A looped student (``share_pattern: cycle``): a block of ``k = L / s`` distinct layers applied ``s`` times, layer
+    ``j`` computing with block layer ``j mod k``'s attention (q / k / v norms included) and MLP (the same modules: stored,
+    counted and updated once), each layer with its own four residual-stream norms. Teacher init: the block is the ``k``
+    teacher layers an untied ``k``-layer student inherits, norms included, so at step 0 the looped student computes
+    exactly that ``k``-layer student applied ``s`` times. Its depth may exceed the teacher's; ``depth_layers`` (``layer_map:
+    auto``) is the proportional depth. Exports reload exactly, sharing included."""
+    from onboard_vlm.students.io import load_student, save_student
+    from onboard_vlm.teachers.gemma4 import Gemma4Teacher
+    from onboard_vlm.utils.tiny import tiny_gemma4_config
+
+    teacher = Gemma4Teacher(config=tiny_gemma4_config(**SHRINK_TINY), load="vision", dtype="float32")
+    T, k, h = SHRINK_TINY["vision_layers"], L // s, 48
+    ti = _shrink_batch()
+    run = lambda m: m(pixel_values=ti.pixel_values, pixel_position_ids=ti.pixel_position_ids).tokens  # noqa: E731
+    loop = dict(num_hidden_layers=L, hidden_size=h, share_every=s, share_pattern="cycle", share_transform="none")
+    m, u = _shrink(teacher, **loop), _shrink(teacher, num_hidden_layers=k, hidden_size=h)
+    assert m.source_layers == [u.source_layers[j % k] for j in range(L)]
+    assert m.depth_layers == [max(0, round((j + 1) * T / L) - 1) for j in range(L)] and u.depth_layers == u.source_layers
+    from onboard_vlm.tasks.feature_distillation import auto_layer_map
+
+    amap = auto_layer_map(m, teacher_layers=T)  # intermediate-layer losses: matched by depth, not by the block layer reused
+    assert amap and amap == {j: m.depth_layers[j] for j in amap} and amap[L - 1] == T - 1
+    layers = m.encoder.encoder.layers
+    for j in range(L):
+        assert layers[j].self_attn is layers[j % k].self_attn and layers[j].mlp is layers[j % k].mlp and m._leader(j) == j % k
+        assert len({id(layers[i].input_layernorm) for i in range(j + 1)}) == j + 1  # every layer its own norms
+    assert m.unique_parameters() == u.unique_parameters() + (L - k) * 4 * h  # + the four residual norms of every further layer
+    with torch.no_grad():
+        want = run(_unrolled(u, s))
+        assert torch.equal(run(m), want)
+        for layer in layers:  # the norms are per layer: change them, export, reload
+            layer.post_feedforward_layernorm.weight.mul_(1.0 + 0.01 * torch.randn_like(layer.post_feedforward_layernorm.weight))
+        layers[0].mlp.down_proj.linear.weight.mul_(1.01)
+        out = run(m)
+        assert not torch.equal(out, want)
+    cfg = {"name": "gemma4_shrink", "tiny": SHRINK_TINY, "out_dim": 96, **loop}
+    save_student(str(tmp_path / "loop"), m, cfg)
+    back, _ = load_student(str(tmp_path / "loop"))
+    with torch.no_grad():
+        torch.testing.assert_close(run(back.eval()), out, rtol=0, atol=0)
+    bl = back.encoder.encoder.layers
+    assert all(bl[j].mlp is bl[j % k].mlp and bl[j].self_attn is bl[j % k].self_attn for j in range(L))
+    assert json.load(open(tmp_path / "loop" / "student_stats.json"))["parameters"] == m.unique_parameters()
+    r = _shrink(teacher, init="random", init_seed=1, **loop)  # random init: shared the same way; proportional depth
+    assert r.source_layers == r.depth_layers and r.encoder.encoder.layers[L - 1].mlp is r.encoder.encoder.layers[(L - 1) % k].mlp
+
+
+def test_looped_student_trains_its_shared_weights_once():
+    """A shared tensor receives the sum of its layers' gradients (one tensor, used s times): the gradient of the looped
+    student equals the sum over the unrolled copies' gradients."""
+    import copy
+
+    from torch import nn
+
+    from onboard_vlm.teachers.gemma4 import Gemma4Teacher
+    from onboard_vlm.utils.tiny import tiny_gemma4_config
+
+    teacher = Gemma4Teacher(config=tiny_gemma4_config(**SHRINK_TINY), load="vision", dtype="float32")
+    ti = _shrink_batch()
+    m = _shrink(teacher, num_hidden_layers=4, hidden_size=48, share_every=2, share_pattern="cycle", share_transform="none").train()
+    u = copy.deepcopy(m)  # untie: every layer its own copy of the shared modules
+    for j, layer in enumerate(u.encoder.encoder.layers):
+        layer.self_attn, layer.mlp = copy.deepcopy(layer.self_attn), copy.deepcopy(layer.mlp)
+    assert u.unique_parameters() > m.unique_parameters()
+    for x in (m, u):
+        x(pixel_values=ti.pixel_values, pixel_position_ids=ti.pixel_position_ids).tokens.pow(2).mean().backward()
+    g = m.encoder.encoder.layers[0].mlp.down_proj.linear.weight.grad
+    parts = [u.encoder.encoder.layers[j].mlp.down_proj.linear.weight.grad for j in (0, 2)]
+    assert all(p.abs().sum() > 0 for p in parts)
+    torch.testing.assert_close(g, parts[0] + parts[1], rtol=1e-5, atol=1e-7)
+    assert isinstance(m.encoder.encoder.layers, nn.ModuleList)
+
+
+def test_looped_student_construction_errors():
+    from onboard_vlm.registry import build_student
+
+    base = {"name": "gemma4_shrink", "tiny": SHRINK_TINY, "out_dim": 96, "load_teacher_weights": False, "share_transform": "none",
+            "share_pattern": "cycle"}
+    for bad, match in [({"num_hidden_layers": 4, "share_every": 1}, "share_every >= 2"), ({"num_hidden_layers": 6, "share_every": 4}, "dividing"),
+                       ({"num_hidden_layers": 10, "share_every": 2}, "distinct layers"),  # a block of 5 > the teacher's 4 layers
+                       ({"num_hidden_layers": 4, "share_every": 2, "share_transform": "linear"}, "share_transform must be none"),
+                       ({"num_hidden_layers": 4, "share_every": 2, "share_pattern": "ring"}, "share_pattern")]:
+        with pytest.raises(ValueError, match=match):
+            build_student({**base, **bad})

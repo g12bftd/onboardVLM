@@ -60,6 +60,11 @@ DEVICES = ["cpu", pytest.param("cuda", marks=CUDA)]
 # ---------------------------------------------------------------------------------------------- quantization
 # A tiny teacher-initialised gemma4_shrink student: 2 of the tiny teacher's 3 layers, 24 of its 48 channels, a 24 -> 48 head.
 QUANT_STUDENT = {"name": "gemma4_shrink", "num_hidden_layers": 2, "hidden_size": 24, "tiny": {}, "init": "teacher", "out_dim": 48}
+# run_distill.py in the grid's recipe (config/experiment/lit/base.yaml) offline: the tiny teacher, the CPU trainer,
+# 70-token images, 2 steps; everything else is the recipe's (input full280, objective mse, AdamW, activation checkpointing)
+LIT_OFFLINE = ["+experiment=lit/base", "teacher=gemma4_tiny", "deploy_vision_dim=48", "trainer=cpu_debug", "input_domain={budgets: [70, 140], max_aspect: 4.0}",
+               "train_budgets=[70]", "val_budgets=[70]", "test_budgets=[70]", "tokens_per_batch=280", "num_workers=0", "data_module.samples_per_epoch=16",
+               "trainer.max_steps=2"]
 
 
 def patches(seed: int, h: int = 96, w: int = 144):

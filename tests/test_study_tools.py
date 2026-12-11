@@ -299,3 +299,132 @@ def test_raw_scores_memory(tmp_path):
         assert (int(rows[name, ""]["peak_bytes"]), int(rows[name, ""]["weight_bytes"]), int(rows[name, ""]["params"])) == \
             (want["peak_bytes"], want["weight_bytes"], want["parameters"])
     assert f"worst-case image of 140 tokens ({N} patches), attention fused" in r.stdout
+
+
+LOOP_TINY = {"vision_hidden": 48, "vision_layers": 4}
+LOOP = f"{P}L4_D24_x2-none-loop"  # a block of 2 layers looped twice
+
+
+def loop_study(tmp):
+    """--study loop at 4 x 24 with a block of 2 (seeds 0, 1): the looped runs and the untied 2- and 4-layer runs, each
+    with real exports of the tiny teacher's students (step 0, the end of training, the best checkpoint), its saved
+    config and its final evaluation."""
+    import torch
+
+    from onboard_vlm.registry import build_student
+    from onboard_vlm.students.io import save_student
+
+    out = tmp / "out"
+    base = {"name": "gemma4_shrink", "tiny": LOOP_TINY, "out_dim": 48, "hidden_size": 24, "init": "teacher", "share_transform": "none"}
+    runs = {f"{P}L2_D24_x1-none": {**base, "num_hidden_layers": 2}, f"{P}L4_D24_x1-none": {**base, "num_hidden_layers": 4},
+            LOOP: {**base, "num_hidden_layers": 4, "share_every": 2, "share_pattern": "cycle"}}
+    for name, cfg in runs.items():
+        for s in (0, 1):
+            run = f"{name}_s{s}"
+            torch.manual_seed(0)  # the same tiny teacher every time
+            m = build_student(cfg)
+            tr = out / "trajectories" / run
+            save_student(str(tr / "step_00000000"), m, cfg)
+            with torch.no_grad():
+                for p in m.parameters():
+                    p.mul_(1.0 + 0.01 * (s + 1))
+            save_student(str(tr / "step_00000010"), m, cfg)
+            save_student(str(out / "students" / run), m, cfg)
+            lmms(tr / "step_00000010" / "eval" / "lmms", 0.5 + 0.01 * s)
+            h = out / "hydra" / "distill" / run / ".hydra"
+            h.mkdir(parents=True)
+            (h / "config.yaml").write_text(json.dumps({"seed": s, "experiment_name": name, "student": cfg, "task": {"optimizer": {"lr": 0.001}}}))
+            (h / "overrides.yaml").write_text(f"- seed={s}\n")
+    return out
+
+
+def lcheck(out, *extra):
+    return subprocess.run([sys.executable, os.path.join(ROOT, "scripts", "check_study.py"), "--root", str(out), "--study", "loop", "--sizes", "4x24",
+                           "--loop-blocks", "2", "--seeds", "0,1", *extra], capture_output=True, text=True)
+
+
+def test_check_study_loop(tmp_path):
+    """check_study.py --study loop: step 0 is the same for every seed and is the untied 2-layer student's export, layer j
+    as its layer j mod 2 (the saved tensors themselves); the recipe is the untied 4-layer run's but for the sharing;
+    every run trained and evaluated. Each check fails when it should."""
+    import torch
+    from safetensors.torch import load_file, save_file
+
+    out = loop_study(tmp_path)
+    r = lcheck(out)
+    assert r.returncode == 0, r.stdout + r.stderr
+    lines = r.stdout.splitlines()
+    assert any(ln.startswith("PASS  step 0") and "4x24 looped 2 x 2: seeds [0, 1] identical" in ln for ln in lines)
+    assert any(ln.startswith("PASS  step 0") and f"{LOOP}_s0: all" in ln and f"tensors are {P}L2_D24_x1-none_s0's at step 0, layer j as its layer j mod 2"
+               in ln for ln in lines)
+    assert sum(ln.startswith("PASS  recipe") and "a block of 2 layers looped 2 times, otherwise the recipe of" in ln for ln in lines) == 2
+    assert any(ln.startswith("INFO  params") and "L4_D24_x2-none-loop_s0" in ln for ln in lines)
+    assert any(ln.startswith("PASS  complete") and "6 of 6 runs trained and evaluated" in ln for ln in lines)
+    f = out / "trajectories" / f"{LOOP}_s1" / "step_00000000" / "student.safetensors"
+    t = load_file(str(f))
+    k = next(n for n in t if n.startswith("encoder.encoder.layers.3.") and "layernorm" in n)  # a norm of the second pass
+    save_file({**t, k: t[k] + 1.0}, str(f))
+    t0 = out / "trajectories" / f"{LOOP}_s0" / "step_00000000" / "student.safetensors"
+    save_file({**t, k: t[k] + 1.0}, str(t0))
+    cfg = out / "hydra" / "distill" / f"{LOOP}_s1" / ".hydra" / "config.yaml"
+    c = json.loads(cfg.read_text())
+    c["student"]["share_transform"], c["task"]["optimizer"]["lr"] = "linear", 0.01
+    cfg.write_text(json.dumps(c))
+    import shutil
+
+    shutil.rmtree(out / "trajectories" / f"{P}L2_D24_x1-none_s1" / "step_00000010" / "eval")
+    r = lcheck(out)
+    fails = [ln for ln in r.stdout.splitlines() if ln.startswith("FAIL")]
+    assert r.returncode == 1
+    assert any(f"{LOOP}_s0: 1 of" in ln and f"tensors are not {P}L2_D24_x1-none_s0's" in ln and k in ln for ln in fails), fails
+    assert any(f"{LOOP}_s1: sharing cycle x2 linear instead of cycle x2 none" in ln and "task.optimizer.lr: 0.001 -> 0.01" in ln for ln in fails)
+    assert any(ln.startswith("FAIL  complete") and "5 of 6 runs" in ln and f"{P}L2_D24_x1-none_s1/step_00000010" in ln for ln in fails)
+    assert torch.equal(load_file(str(f))[k], load_file(str(t0))[k])
+
+
+def test_raw_scores_loop(tmp_path):
+    """raw_scores.py: a looped student is its own row, <L>x<D> loop<k>; its parameters and weight bytes are its own
+    (the block's tensors once, every layer's norms), its peaks the untied student's of the same depth (the memory
+    model of its export's config)."""
+    import csv
+
+    out = loop_study(tmp_path)
+    subprocess.run([sys.executable, os.path.join(ROOT, "scripts", "raw_scores.py"), "--root", str(out)], capture_output=True, text=True, check=True)
+    rows = {}
+    for x in csv.DictReader(open(out / "tables" / "raw_scores.csv")):
+        if x["snapshot"] == "final":
+            rows.setdefault(x["model"], []).append(x)
+    assert set(rows) == {"2x24", "4x24", "4x24 loop2"} and all(len(v) == 2 for v in rows.values())
+    stats = {n: json.load(open(out / "students" / f"{r}_s0" / "student_stats.json"))["parameters"]
+             for n, r in (("2x24", f"{P}L2_D24_x1-none"), ("4x24", f"{P}L4_D24_x1-none"), ("4x24 loop2", LOOP))}
+    assert all(int(rows[n][0]["params"]) == stats[n] for n in rows)
+    assert stats["2x24"] < stats["4x24 loop2"] == stats["2x24"] + 2 * 4 * 24 < stats["4x24"]  # + the norms of the second pass
+    one = {n: rows[n][0] for n in rows}
+    assert int(one["2x24"]["weight_bytes"]) < int(one["4x24 loop2"]["weight_bytes"]) < int(one["4x24"]["weight_bytes"])
+    assert one["4x24 loop2"]["peak_bytes"] == one["4x24"]["peak_bytes"] != ""
+    assert int(one["4x24"]["resident_peak_bytes"]) - int(one["4x24 loop2"]["resident_peak_bytes"]) == \
+        int(one["4x24"]["weight_bytes"]) - int(one["4x24 loop2"]["weight_bytes"])
+
+
+def test_raw_scores_and_plots_name_qat_and_loop_runs(tmp_path):
+    """QAT runs (-<fmt>qat) are rows of their student precision with Q = QAT; looped runs rows of their own; the plot
+    script parses both names."""
+    import csv
+
+    out = tmp_path / "out"
+    for run in (f"{P}L12_D384_x1-none-w4a8qat_s0", f"{P}L12_D384_x1-none-w8qat_s0", f"{P}L12_D384_x6-none-loop_s2", f"{P}L12_D384_x6-none_s0"):
+        lmms(out / "trajectories" / run / "step_00000010" / "eval" / "lmms", 0.5)
+        (out / "students" / run).mkdir(parents=True)
+        (out / "students" / run / "student.safetensors").write_bytes(b"x")
+    subprocess.run([sys.executable, os.path.join(ROOT, "scripts", "raw_scores.py"), "--root", str(out)], capture_output=True, text=True, check=True)
+    rows = [(x["model"], x["student_precision"], x["ptq_method"], x["seed"]) for x in csv.DictReader(open(out / "tables" / "raw_scores.csv"))
+            if x["snapshot"] == "final"]
+    assert sorted(rows) == sorted([("12x384", "w4a8", "QAT", "0"), ("12x384", "w8", "QAT", "0"), ("12x384 loop2", "fp", "", "2")])  # MiniViT x6: not a study row
+    sys.path.insert(0, os.path.join(ROOT, "scripts"))
+    try:
+        import plot_study as ps
+    finally:
+        sys.path.remove(os.path.join(ROOT, "scripts"))
+    q, lp, fp = (ps.name_fields(f"{P}L12_D384_{x}") for x in ("x1-none-w4a8qat", "x6-none-loop", "x1-none"))
+    assert q["sprec"] == "w4a8 QAT" and (q["L"], q["D"]) == (fp["L"], fp["D"]) == (lp["L"], lp["D"])
+    assert lp["block"] == 2 and fp["block"] == 12 and "looped: 2 layers x 6" in lp["loop"] and fp["loop"] == "" and lp["sprec"] == fp["sprec"]

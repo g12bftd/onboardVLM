@@ -23,7 +23,7 @@ from torch import nn
 
 from onboard_vlm.registry import build_student
 
-QAT_KEYS = ("quant_exec", "quant_init", "quant_weight_scale", "load_teacher_weights")  # never part of an export's config
+QAT_KEYS = ("quant_exec", "quant_init", "quant_weight_scale", "qat_from", "quant_calib_images", "load_teacher_weights")  # never part of an export's config
 
 
 def save_student(directory: str, student: nn.Module, config: dict[str, Any]) -> None:

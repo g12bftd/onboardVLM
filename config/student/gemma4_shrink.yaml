@@ -7,12 +7,16 @@ intermediate_size: null        # null = 4 x hidden_size (the teacher's ratio)
 init: teacher                  # teacher (inherit selected layers / channels) | random (transformers' initialiser)
 layer_selection: uniform       # uniform (evenly spaced, DistilBERT) | first | last | [explicit teacher layers]
 width_selection: uniform       # uniform | first (weight selection, Xu et al. ICLR 2024; whole heads / MLP units)
-share_every: 1                 # weight multiplexing (MiniViT, Zhang et al. CVPR 2022): k consecutive layers share attention + MLP
-share_transform: linear        # per-layer transform of shared layers: linear | dwconv (3x3 depthwise on the patch grid) | none
+share_every: 1                 # weight sharing: groups of share_every layers use one set of attention + MLP weights
+share_pattern: consecutive     #   consecutive: weight multiplexing (MiniViT, Zhang et al. CVPR 2022), k consecutive layers share
+                               #   cycle: a looped transformer, a block of L / share_every layers applied share_every times (docs/looped.md)
+share_transform: linear        # per-layer transform of shared layers: linear | dwconv (3x3 depthwise on the patch grid) | none (cycle: none)
 quant: none                    # none | w8a8 | w4a8 | w2a8 | w8 | w4 | w2: Google's quantized format (docs/quantization.md); training a
-                               # quantized student is QAT (Brevitas fake quantization) from a PTQ export of scripts/ptq.py:
-quant_init: null               #   that export's directory (students/<run>-<fmt>ptq-<method>; its format must be `quant`)
-quant_weight_scale: fixed      #   fixed (the export's per-channel weight scales) | dynamic (absmax of the current weights)
+                               # quantized student is QAT (Brevitas fake quantization), starting from
+qat_from: export               #   export: a PTQ export of scripts/ptq.py | float: this floating-point student (docs/quantization.md, section 7)
+quant_init: null               #   export: that export's directory (students/<run>-<fmt>ptq-<method>; its format must be `quant`)
+quant_weight_scale: fixed      #   export: fixed (the export's per-channel weight scales) | dynamic (absmax of the current weights)
+quant_calib_images: 512        #   float: training images (PTQ's calibration images) calibrating the activation scales before training
 quant_exec: fake               #   fake (QAT) | google (an export loaded into Google's executor: set by load_student)
 init_seed: ${init_seed}
 out_dim: ${deploy_vision_dim}

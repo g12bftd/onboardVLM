@@ -25,6 +25,12 @@ Quantizers (one per role; all symmetric, zero point 0, signed integers on Google
   ``max``     the maximum of ``|x|`` per calibration image, averaged.
   Calibrated scales are capped at the ``clip`` scale where the student has a finite clip range: the quantized model
   never passes values its floating-point original clips.
+
+QAT from the floating-point student (:func:`init_qat_from_float`; Brevitas' own QAT quantizers): weights ``absmax``
+recomputed at every forward (``dynamic``), activations one *learned* scale per tensor, stored as ``log2`` of the range
+(``RestrictValueType.LOG_FP``, as in Brevitas' QAT examples: a step of the optimiser changes the scale by a factor,
+whatever its magnitude), initialised by ``pct`` calibration capped at the clip scale, then trained with the weights
+(the straight-through estimator gives LSQ's gradient, Esser et al., ICLR 2020).
 """
 
 from __future__ import annotations
@@ -63,10 +69,14 @@ def _weight_quant(bits: int, scale: str, dynamic: bool) -> Any:
     raise ValueError(f"weight scale must be one of {WEIGHT_SCALES}, got {scale!r}")
 
 
-def _act_quant(calib: str) -> Any:
-    from brevitas.inject.enum import StatsOp
+def _act_quant(calib: str, learned: bool = False) -> Any:
+    from brevitas.inject.enum import RestrictValueType, StatsOp
     from brevitas.quant.scaled_int import Int8ActPerTensorFloat, Int8ActPerTensorFloatMSE
 
+    if learned:  # QAT from float: pct-initialised, then trained in the log2 domain
+        if calib != "pct":
+            raise ValueError(f"learned activation scales are initialised by pct calibration, got {calib!r}")
+        return Int8ActPerTensorFloat.let(restrict_scaling_type=RestrictValueType.LOG_FP)
     if calib in ("clip", "pct"):  # clip: the same quantizer, its scale set from the clip range
         return Int8ActPerTensorFloat
     if calib == "mse":
@@ -96,11 +106,12 @@ def fake_quant_linears(model: nn.Module) -> list[tuple[str, nn.Module]]:
 
 
 def quantize_model(model: nn.Module, fmt: QuantFormat | str, weight_scale: str = "absmax", act_calib: str = "clip",
-                   dynamic_weight_scale: bool = False) -> list[str]:
+                   dynamic_weight_scale: bool = False, learned_act_scale: bool = False) -> list[str]:
     """Replace the linears ``fmt`` quantizes in ``model`` by Brevitas fake-quantized ones (weights copied, fp32), in
     place; returns their names. The clip ranges of the ``Gemma4ClippableLinear`` wrappers stay active (the
     floating-point model is what calibration observes) until :func:`finalize` removes them. Activation scales are
-    unset (``set_clip_scales`` / ``calibrate_activations``)."""
+    unset (``set_clip_scales`` / ``calibrate_activations``). They are fixed, unless ``learned_act_scale`` (QAT from
+    float: trained, log2 domain); weight-scale parameters are never trained."""
     fmt = get_format(fmt) if isinstance(fmt, str) else fmt
     cls = _quant_linear_class()
     names, done = [], {}
@@ -112,8 +123,8 @@ def quantize_model(model: nn.Module, fmt: QuantFormat | str, weight_scale: str =
                 raise ValueError(f"{name}: quantized linears have no bias")
             q = cls(lin.in_features, lin.out_features, bias=False,
                     weight_quant=_weight_quant(bits, weight_scale, dynamic_weight_scale),
-                    input_quant=_act_quant(act_calib) if q_in else None,
-                    output_quant=_act_quant(act_calib) if q_out else None,
+                    input_quant=_act_quant(act_calib, learned_act_scale) if q_in else None,
+                    output_quant=_act_quant(act_calib, learned_act_scale) if q_out else None,
                     return_quant_tensor=False).to(lin.weight.device)
             with torch.no_grad():
                 q.weight.copy_(lin.weight.float())
@@ -122,11 +133,21 @@ def quantize_model(model: nn.Module, fmt: QuantFormat | str, weight_scale: str =
             done[id(lin)] = q
         setattr(holder, attr, done[id(lin)])
         names.append(name)
-    for q in done.values():  # quantizer parameters are never trained (fixed scales; QAT trains the weights)
+    for q in done.values():  # quantizer parameters are not trained (fixed scales), but learned activation scales
         for n, p in q.named_parameters():
             if n != "weight":
-                p.requires_grad_(False)
+                p.requires_grad_(learned_act_scale and _is_act_scale(n))
     return names
+
+
+def _is_act_scale(param_name: str) -> bool:
+    """The parameter of an activation quantizer's scale (``input_quant`` / ``output_quant``), by its name in a linear."""
+    return param_name.startswith(("input_quant.", "output_quant.")) and param_name.endswith(".scaling_impl.value")
+
+
+def act_scale_parameters(model: nn.Module) -> list[tuple[str, nn.Parameter]]:
+    """The activation-scale parameters of ``model``'s fake-quantized linears (learned in QAT from float), by name."""
+    return [(f"{n}.{k}", p) for n, q in fake_quant_linears(model) for k, p in q.named_parameters() if _is_act_scale(k)]
 
 
 def init_weight_scales(model: nn.Module) -> None:
@@ -146,26 +167,38 @@ def _int_scaling(proxy: nn.Module) -> float:
     return float(tq.int_scaling_impl(tq.msb_clamp_bit_width_impl()))
 
 
+def act_scale_set(proxy: nn.Module) -> bool:
+    """Whether an activation quantizer's scale is set (calibrated, set, or loaded with a state dict)."""
+    impl = _scaling_impl(proxy)
+    return impl.counter > impl.collect_stats_steps
+
+
 def act_scale(proxy: nn.Module | None) -> float:
     """The static scale of an activation quantizer (0.0 when the side is not quantized: Google's convention)."""
     if proxy is None or not proxy.is_quant_enabled:
         return 0.0
-    impl = _scaling_impl(proxy)
-    if impl.counter <= impl.collect_stats_steps:
+    if not act_scale_set(proxy):
         raise RuntimeError("activation scale not set (calibrate first)")
-    return float(proxy.scale())
+    with torch.no_grad():
+        return float(proxy.scale())
+
+
+def _log_domain(impl: nn.Module) -> bool:
+    return type(impl.restrict_scaling_pre).__name__ == "LogTwo"
 
 
 def set_act_scale(proxy: nn.Module, scale: float) -> None:
-    """Set a static activation scale exactly (``scale * 128`` is the stored range; powers of two are exact)."""
+    """Set an activation scale (``scale * 128`` is the stored range). Exactly for a fixed scale (powers of two are
+    exact); a learned one is stored as ``log2`` of the range and reads back within 2 ulp (``2^log2(r)`` rounds)."""
     if not (math.isfinite(scale) and scale > 0):
         raise ValueError(f"activation scale must be finite and positive, got {scale}")
     impl = _scaling_impl(proxy)
+    rng = scale * _int_scaling(proxy)
     with torch.no_grad():
-        impl.value.fill_(scale * _int_scaling(proxy))
+        impl.value.fill_(math.log2(rng) if _log_domain(impl) else rng)
     impl.counter = impl.collect_stats_steps + 1
-    got = float(proxy.scale())
-    if got != float(torch.tensor(scale, dtype=torch.float32)):
+    got, want = act_scale(proxy), float(torch.tensor(scale, dtype=torch.float32))
+    if (abs(got - want) > 2 * 2.0**-23 * want) if _log_domain(impl) else got != want:
         raise RuntimeError(f"activation scale {scale} stored as {got}")
 
 
@@ -213,9 +246,10 @@ def set_clip_scales(model: nn.Module, skip_unclipped: bool = False) -> int:
 
 
 def calibrate_activations(model: nn.Module, batches: Iterable[Any], run: Callable[[nn.Module, Any], Any]) -> dict[str, int]:
-    """Static activation scales from calibration data (Brevitas' ``calibration_mode``: the floating-point model runs,
-    with its clip ranges, and each activation quantizer averages its statistic over the batches), then capped at the
-    clip scale (:func:`clip_scale`) where there is one. ``run(model, batch)`` runs one forward pass."""
+    """Activation scales from calibration data (Brevitas' ``calibration_mode``: the floating-point model runs, with its
+    clip ranges, and each activation quantizer averages its statistic over the batches), then capped at the clip scale
+    (:func:`clip_scale`) where there is one. ``run(model, batch)`` runs one forward pass. Fixed scales for PTQ; the
+    initial values of learned ones for QAT from float."""
     from brevitas.graph.calibrate import calibration_mode
 
     with torch.no_grad(), calibration_mode(model):
@@ -342,6 +376,43 @@ def set_weight_scale(q: nn.Module, scale: torch.Tensor) -> None:
         got = q.quant_weight().scale
     if not torch.equal(got.float().cpu(), scale.float().cpu().view_as(got)):
         raise RuntimeError("weight scale not stored exactly")
+
+
+def init_qat_from_float(model: nn.Module, fmt: QuantFormat | str) -> list[str]:
+    """QAT from the floating-point student (``qat_from: float``), in place: ``fmt``'s linears become Brevitas
+    fake-quantized ones with absmax weight scales recomputed at every forward and learned activation scales (module
+    docstring), the weights the floating-point ones. The activation scales are unset and the float clip ranges still
+    active: :func:`prepare_qat_from_float` calibrates them on training images (with the clip ranges, as PTQ does),
+    then drops the clips (:func:`finalize`). Returns the quantized linears' names."""
+    return quantize_model(model, fmt, "absmax", "pct", dynamic_weight_scale=True, learned_act_scale=True)
+
+
+def qat_needs_calibration(model: nn.Module) -> bool:
+    """Whether an activation scale of ``model`` is unset (not calibrated, nor loaded with a state dict)."""
+    return any(not act_scale_set(getattr(q, f"{side}_quant")) for _, _, q, side in _act_sides(model))
+
+
+def prepare_qat_from_float(model: nn.Module, fmt: QuantFormat | str, batches: list[Any] | None,
+                           run: Callable[[nn.Module, Any], Any]) -> dict[str, Any]:
+    """Before training a student of :func:`init_qat_from_float`: calibrate its activation scales on ``batches``
+    (:func:`calibrate_activations`: the floating-point model with its clip ranges, ``pct``, capped at the clip scale), in
+    eval mode, then :func:`finalize` (an ``a8`` format's int8 grid replaces the float clip ranges), so training and every
+    validation compute the deployed function. ``batches=None`` (resuming from a Lightning checkpoint): finalize only,
+    the scales come with the checkpoint's state dict. A weight-only format has no activation scale: nothing to
+    calibrate. Returns a report."""
+    fmt = get_format(fmt) if isinstance(fmt, str) else fmt
+    report: dict[str, Any] = {"format": fmt.name, "quantized_linears": len(fake_quant_linears(model)),
+                              "activation_scales": sum(1 for _ in _act_sides(model))}
+    if report["activation_scales"] and batches is not None:
+        training = model.training
+        model.eval()
+        report["calibration"] = calibrate_activations(model, batches, run)
+        model.train(training)
+        report["scales"] = {f"{n}.{side}": act_scale(getattr(q, f"{side}_quant")) for n, _, q, side in _act_sides(model)}
+    elif report["activation_scales"]:
+        report["calibration"] = "none: the activation scales are loaded with the checkpoint"
+    finalize(model, fmt)
+    return report
 
 
 def init_qat(model: nn.Module, fmt: QuantFormat | str, export_dir: str | None, weight_scale: str = "fixed") -> None:

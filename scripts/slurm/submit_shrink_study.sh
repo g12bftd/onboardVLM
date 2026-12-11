@@ -41,6 +41,16 @@
 #               like any run (Google's executor in exact fp32). Seed 0's PTQ runs are ptq_select's (the same names):
 #               only evaluated. --calib-images / --calib-seed: another calibration set (runs ...-c<n> / -cs<seed>: the
 #               calibration sensitivity check).
+#   qat         quantization-aware distillation from the floating-point student (docs/quantization.md, section 7): the
+#               recipe of the floating-point runs, the student's linears fake-quantized by Brevitas from step 0 (weights:
+#               absmax per channel at every step; activations: learned scales, calibrated on PTQ's 512 calibration images
+#               before step 0), at --sizes (default 12x384,16x384,12x512,16x512) x --formats (default w8a8,w4a8,w2a8,w8,
+#               w4,w2), seed 0 by default; runs <name>-<format>qat, evaluated like any run (their exports in Google's
+#               format). Independent of PTQ: no export or PTQ method is used. Compare with --study ptq at the same sizes.
+#   loop        looped students (docs/looped.md): a block of k distinct layers applied L / k times (share_pattern cycle,
+#               norms per layer), at effective sizes --sizes (default 12x384,16x384,12x512,16x512) x blocks --loop-blocks
+#               (default 2,4; a block that does not divide L is skipped), runs <name with x<L/k>-none>-loop, with the
+#               untied baselines of the same width at depth L (same compute) and at depth k (same weights); seeds 0,1,2.
 #   memory      no training: the memory of every vision encoder of --depths x --widths on one GPU (scripts/vision_memory.py:
 #               parameters, weight bytes in bf16 and in Google's W8A8 format, peak activation memory at every token
 #               budget with sdpa and eager attention) -> $ONBOARD_VLM_OUT/tables/vision_memory.{json,csv,md}
@@ -89,7 +99,7 @@ LIT_STUDENT="8 768" LIT_OBJECTIVE="mse" LIT_INPUT="full280" LIT_LR="0.001" MD_SC
 EVAL_VLMS="" ONLY="*" DEPTHS="2 4 8 12 16" WIDTHS="256 384 512 768" PER_NODE=4
 LIT_INIT="teacher" RETRIES=3 LMMS_TASKS="" FIRST_SEEDS="" ALLOW_RECIPE="" SIZES=""
 PTQ_FORMATS="" PTQ_METHODS="" CALIB_IMAGES=512 CALIB_SEED=0 PTQ_TIME="12:00:00"
-ZO_LRS="0.01 0.001 0.0001 0.00001 0.000001" ZO_LR="" ZO_LR_NH=""
+ZO_LRS="0.01 0.001 0.0001 0.00001 0.000001" ZO_LR="" ZO_LR_NH="" LOOP_BLOCKS="2 4"
 EXTRA=()
 while [ $# -gt 0 ]; do
   case "$1" in
@@ -114,8 +124,9 @@ while [ $# -gt 0 ]; do
     --lmms-steps) LMMS_STEPS="$2"; shift 2 ;;        # exports that get the full general suite: last | first,last | all
     --per-node) PER_NODE="$2"; shift 2 ;;            # training runs per node job, one per GPU (default 4)
     --init) LIT_INIT="$2"; shift 2 ;;                # teacher | random: the student's initialisation (lit/base studies)
-    --sizes) SIZES="${2//,/ }"; shift 2 ;;           # quant / ptq / zo / zo_lr studies: <layers>x<width>, comma-separated (ptq: or grid)
-    --formats) PTQ_FORMATS="$2"; shift 2 ;;          # ptq studies: quantization formats, comma-separated
+    --sizes) SIZES="${2//,/ }"; shift 2 ;;           # quant / ptq / qat / loop / zo / zo_lr studies: <layers>x<width>, comma-separated (ptq: or grid)
+    --formats) PTQ_FORMATS="$2"; shift 2 ;;          # ptq / qat studies: quantization formats, comma-separated
+    --loop-blocks) LOOP_BLOCKS="${2//,/ }"; shift 2 ;;  # loop study: distinct layers k of the looped block, comma-separated (default 2,4)
     --methods) PTQ_METHODS="$2"; shift 2 ;;          # ptq studies: PTQ methods <weights>-<activations>, comma-separated
     --calib-images) CALIB_IMAGES="$2"; shift 2 ;;    # ptq studies: calibration images (default 512)
     --calib-seed) CALIB_SEED="$2"; shift 2 ;;        # ptq studies: seed of the calibration images (default 0)
@@ -141,8 +152,10 @@ if [ "$PARTITION" = debug ]; then given time || TIME="$DEBUG_TIME"; given ptq-ti
 if [ "$EVAL_PARTITION" = debug ]; then given eval-time || EVAL_TIME="$DEBUG_TIME"; fi
 if [ "$PARTITION" = debug ] || [ "$EVAL_PARTITION" = debug ]; then given retries || RETRIES=12; fi
 case "$LIT_INIT" in teacher|random) ;; *) echo "--init teacher | random" >&2; exit 2 ;; esac
-[ -n "$SEEDS" ] || case "$STUDY" in zo_lr|ptq_select) SEEDS="0" ;; *) SEEDS="0,1,2" ;; esac  # selection studies: one seed
-[ -n "$SIZES" ] || case "$STUDY" in zo) SIZES="12x512 8x384 4x256" ;; zo_lr) SIZES="8x384" ;; *) SIZES="16x768 12x512 8x384 4x256" ;; esac
+[ -n "$SEEDS" ] || case "$STUDY" in zo_lr|ptq_select|qat) SEEDS="0" ;; *) SEEDS="0,1,2" ;; esac  # selection studies, QAT: one seed
+[ -n "$SIZES" ] || case "$STUDY" in zo) SIZES="12x512 8x384 4x256" ;; zo_lr) SIZES="8x384" ;; qat|loop) SIZES="12x384 16x384 12x512 16x512" ;;
+  *) SIZES="16x768 12x512 8x384 4x256" ;; esac
+for k in $LOOP_BLOCKS; do [[ "$k" =~ ^[1-9][0-9]*$ ]] || { echo "--loop-blocks <distinct layers>,... (got $k)" >&2; exit 2; }; done
 if [ "$SIZES" = grid ]; then SIZES=""; for D in $WIDTHS; do for L in $DEPTHS; do SIZES+="${L}x$D "; done; done; fi
 for z in $SIZES; do [[ "$z" =~ ^[0-9]+x[0-9]+$ ]] || { echo "--sizes <layers>x<width>,... (got $z)" >&2; exit 2; }; done
 for v in $ZO_LRS $ZO_LR $ZO_LR_NH; do [[ "$v" =~ ^[0-9]*\.[0-9]+$ ]] || { echo "MeZO learning rates are decimals, e.g. 0.0001 (got $v)" >&2; exit 2; }; done
@@ -172,6 +185,8 @@ shrink() {  # shrink <layers> <width> <init> <layer_selection> <width_selection>
   echo "shrink_$(key_of "$t")_${in}_${obj}${m%%|*}_lr${lr}_L$1_D$2_$3_$4-$5|+experiment=shrink/base teacher=$t input=$in objective=$obj task.optimizer.lr=$lr student.num_hidden_layers=$1 student.hidden_size=$2 student.init=$3 student.layer_selection=$4 student.width_selection=$5 ${m#*|}"
 }
 lit() {  # lit <objective> <mixup alpha> <layers> <width> <share_every> <share_transform> [md scale]   (env: T, IN, LR, Z)
+  # Z: a variant named by a suffix: mezo | mezonh | ridge (no backpropagation), qat-<format> (QAT from the float student),
+  # loop (share_every layers looped: share_pattern cycle)
   local t="${T:-$TEACHER_CFG}" in="${IN:-$LIT_INPUT}" lr="${LR:-$LIT_LR}" z="${Z:-}" m; m="$(mdo "$1" "${7:-}")"
   local n="lit_$(key_of "$t")_${in}_$1${m%%|*}_mx$2_lr${lr}_L$3_D$4_x$5-$6" o="" mo="${m#*|}"
   # random init: lit/base's experiment_name has no such field, so the name (and run_id) is set explicitly
@@ -180,6 +195,10 @@ lit() {  # lit <objective> <mixup alpha> <layers> <width> <share_every> <share_t
     mezo) n+="-mezo"; o+=" +task.optimizer.method=mezo +task.optimizer.name=sgd trainer.gradient_clip_val=null" ;;
     mezonh) n+="-mezonh"; o+=" +task.optimizer.method=mezo +task.optimizer.name=sgd +task.optimizer.zo_params=norms_head trainer.gradient_clip_val=null" ;;
     ridge) n+="-ridge"; o+=" +task.optimizer.method=ridge_head trainer.gradient_clip_val=null trainer.check_val_every_n_epoch=10 trainer.val_check_interval=1.0 +callbacks.trajectory.fractions=[0.0,1.0]" ;;
+    qat-*) n+="-${z#qat-}qat"; o+=" student.quant=${z#qat-} student.qat_from=float" ;;  # onboard_vlm/quant/qat.py
+    loop) n+="-loop"; o+=" student.share_pattern=cycle" ;;  # a block of <layers> / <share_every> layers, looped
+    "") ;;
+    *) echo "lit: unknown variant Z=$z" >&2; return 2 ;;
   esac
   [ -z "$o" ] || o+=" experiment_name=$n"
   echo "$n|+experiment=lit/base teacher=$t input=$in objective=$1 data_module.collator.mixup_alpha=$2 task.optimizer.lr=$lr student.num_hidden_layers=$3 student.hidden_size=$4 student.share_every=$5 student.share_transform=$6${mo:+ $mo}$o"
@@ -258,6 +277,33 @@ case "$STUDY" in
     mapfile -t P < <(ptq "${SRC[@]}") || exit 2
     [ ${#P[@]} -gt 0 ] || { echo "--formats $PTQ_FORMATS --methods $PTQ_METHODS: no PTQ configuration (see the error above)" >&2; exit 2; }
     CONFIGS=("${SRC[@]}" "${P[@]}") ;;
+  qat)  # quantization-aware distillation from the floating-point student, at --sizes x --formats (onboard_vlm/quant/qat.py)
+    [ "$LIT_INIT" = teacher ] || { echo "--study qat: teacher init (no --init)" >&2; exit 2; }
+    PTQ_FORMATS="${PTQ_FORMATS:-w8a8,w4a8,w2a8,w8,w4,w2}"
+    for f in ${PTQ_FORMATS//,/ }; do case "$f" in w8a8|w4a8|w2a8|w8|w4|w2) ;; *) echo "--formats: w8a8 w4a8 w2a8 w8 w4 w2 (got $f)" >&2; exit 2 ;; esac; done
+    CONFIGS=()
+    for z in $SIZES; do for f in ${PTQ_FORMATS//,/ }; do CONFIGS+=("$(Z=qat-$f lit "$O" 0.0 "${z%x*}" "${z#*x}" 1 none)"); done; done
+    for z in $SIZES; do  # per size: the QAT runs' training curves beside the floating-point run's (the grid's)
+      idx=(); for ((i = 0; i < ${#CONFIGS[@]}; i++)); do [[ "${CONFIGS[$i]%%|*}" == *"_L${z%x*}_D${z#*x}_"* ]] && idx+=("$i"); done
+      FP="$(lit "$O" 0.0 "${z%x*}" "${z#*x}" 1 none)"
+      PLOTS+=("qat_$z|{sprec}||${FP%%|*} $(names "${idx[@]}")")
+    done ;;
+  loop)  # looped students at effective sizes --sizes, blocks of --loop-blocks distinct layers, and their untied baselines
+    [ "$LIT_INIT" = teacher ] || { echo "--study loop: teacher init (no --init)" >&2; exit 2; }
+    CONFIGS=(); declare -A SEEN=()
+    add() { local c="$1"; [ -n "${SEEN[${c%%|*}]:-}" ] || { SEEN[${c%%|*}]=1; CONFIGS+=("$c"); }; }
+    for z in $SIZES; do L="${z%x*}"; D="${z#*x}"
+      for k in $LOOP_BLOCKS; do
+        if [ "$k" -ge "$L" ] || [ $((L % k)) -ne 0 ]; then echo "  skip     $z with a block of $k layers (does not loop to depth $L)" >&2; continue; fi
+        add "$(Z=loop lit "$O" 0.0 "$L" "$D" $((L / k)) none)"
+        add "$(lit "$O" 0.0 "$k" "$D" 1 none)"   # untied, the same weights (k layers)
+      done
+      add "$(lit "$O" 0.0 "$L" "$D" 1 none)"      # untied, the same compute (L layers)
+    done
+    for D in $(for z in $SIZES; do echo "${z#*x}"; done | sort -un); do  # per width: looped students and both baselines
+      idx=(); for ((i = 0; i < ${#CONFIGS[@]}; i++)); do [[ "${CONFIGS[$i]%%|*}" == *"_D${D}_"* ]] && idx+=("$i"); done
+      PLOTS+=("loop_width_$D|{L} layers{loop}|L|$(names "${idx[@]}")")
+    done ;;
   zo_lr)  # MeZO's learning rate, all parameters and norms + head, at --sizes
     [ "$LIT_INIT" = teacher ] || { echo "--study zo_lr: teacher init (no --init)" >&2; exit 2; }
     CONFIGS=()
@@ -272,7 +318,7 @@ case "$STUDY" in
                 "$(LR=${ZO_LR_NH:-$ZO_LR} Z=mezonh lit "$O" 0.0 "$L" "$D" 1 none)" "$(Z=ridge lit "$O" 0.0 "$L" "$D" 1 none)")
     done ;;
   checks|memory) CONFIGS=() ;;
-  *) echo "--study references | checks | memory | zo_lr | zo | identity | lr | target | input | objective | md_scale | mixup | multiplex | depth | width | init | grid | quant | ptq_select | ptq" >&2; exit 2 ;;
+  *) echo "--study references | checks | memory | zo_lr | zo | identity | lr | target | input | objective | md_scale | mixup | multiplex | depth | width | init | grid | quant | ptq_select | ptq | qat | loop" >&2; exit 2 ;;
 esac
 IFS=, read -r -a GLOBS <<< "$ONLY"  # patterns, not expanded against files
 KEPT=(); for c in "${CONFIGS[@]}"; do for g in "${GLOBS[@]}"; do if [[ "${c%%|*}" == $g ]]; then KEPT+=("$c"); break; fi; done; done
@@ -412,9 +458,14 @@ for c in "${CONFIGS[@]}"; do
       # the reference recipe: the seed-0, teacher-initialised, floating-point run with the floating-point teacher
       REF="${NAME%-random}"; REF="${REF/_it_w8a8_/_it_}"
       IGN=""; [ "${NAME/_it_w8a8_/_it_}" = "$NAME" ] || IGN="teacher"  # the teacher-precision condition
-      case "$NAME" in *-mezo|*-mezonh|*-ridge)  # without backpropagation: the method, its learning rate and its schedule settings
-        REF="$(echo "${REF%-*}" | sed -E "s/_lr[0-9.]+_L/_lr${LIT_LR}_L/")"
-        IGN="task.optimizer.method,task.optimizer.name,task.optimizer.zo_params,task.optimizer.lr,trainer.gradient_clip_val,trainer.check_val_every_n_epoch,trainer.val_check_interval,callbacks.trajectory.fractions" ;;
+      case "$NAME" in
+        *-mezo|*-mezonh|*-ridge)  # without backpropagation: the method, its learning rate and its schedule settings
+          REF="$(echo "${REF%-*}" | sed -E "s/_lr[0-9.]+_L/_lr${LIT_LR}_L/")"
+          IGN="task.optimizer.method,task.optimizer.name,task.optimizer.zo_params,task.optimizer.lr,trainer.gradient_clip_val,trainer.check_val_every_n_epoch,trainer.val_check_interval,callbacks.trajectory.fractions" ;;
+        *qat)  # QAT from float: the floating-point run of the same size, but for the student's precision
+          REF="${REF%-*}"; IGN="student.quant,student.qat_from" ;;
+        *-loop)  # looped: the untied run of the same depth and width, but for the sharing
+          REF="$(echo "${REF%-loop}" | sed -E 's/_x[0-9]+-none$/_x1-none/')"; IGN="student.share_every,student.share_pattern" ;;
       esac
       REF="${REF}_s0"; RF="$OUT/hydra/distill/$REF/.hydra/overrides.yaml"
       if [ "$REF" != "$RUN" ]; then
@@ -604,6 +655,14 @@ if [ "$STUDY" = ptq_select ] || [ "$STUDY" = ptq ]; then
   echo "once $W have finished (login node): python scripts/check_study.py --study $STUDY --sizes ${SIZES// /,} --seeds $SEEDS --formats $PTQ_FORMATS --methods $PTQ_METHODS$CS" >&2
   [ "$STUDY" = ptq_select ] || echo "                                                 python scripts/raw_scores.py" >&2
   exit 0
+fi
+if [ "$STUDY" = qat ]; then
+  echo "once the evaluations have finished (login node): python scripts/check_study.py --study qat --sizes ${SIZES// /,} --seeds $SEEDS --formats $PTQ_FORMATS" >&2
+  echo "                                                 python scripts/raw_scores.py   (QAT rows: S = format, Q = QAT; PTQ rows of --study ptq beside them)" >&2
+fi
+if [ "$STUDY" = loop ]; then
+  echo "once the evaluations have finished (login node): python scripts/check_study.py --study loop --sizes ${SIZES// /,} --loop-blocks ${LOOP_BLOCKS// /,} --seeds $SEEDS" >&2
+  echo "                                                 python scripts/raw_scores.py   (looped rows: <L>x<D> loop<k>)" >&2
 fi
 if [ ${#PLOTS[@]} -eq 0 ]; then
   case "$STUDY" in depth) LAB='{L} layers'; ORD="L" ;; width) LAB='width {D}'; ORD="D" ;;

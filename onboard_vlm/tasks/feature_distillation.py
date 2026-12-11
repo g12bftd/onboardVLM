@@ -23,13 +23,13 @@ from onboard_vlm.utils.logging import describe_module, stage
 
 def auto_layer_map(student, points: int = 3, teacher_layers: int = 16) -> dict[int, int]:
     """``layer_map: auto``: ``points`` student layers spread over its depth (the last one included), each
-    matched to the teacher layer it corresponds to: the layer it was initialised from
-    (``student.source_layers``, gemma4_shrink) or the one at the same relative depth."""
+    matched to the teacher layer it corresponds to in depth (``student.depth_layers``, gemma4_shrink: the layer it was
+    initialised from, or for a looped student the proportional depth) or the one at the same relative depth."""
     n = len(getattr(student, "layer_dims", {}) or {})
     if n == 0:
         return {}
     picks = sorted({max(0, round(k * n / points) - 1) for k in range(1, points + 1)})
-    src = getattr(student, "source_layers", None) or [round((j + 1) * teacher_layers / n) - 1 for j in range(n)]
+    src = getattr(student, "depth_layers", None) or [round((j + 1) * teacher_layers / n) - 1 for j in range(n)]
     return {j: int(src[j]) for j in picks}
 
 

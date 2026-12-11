@@ -16,7 +16,9 @@ Configuration, data and training follow TimeFM `cerebro_v2`:
 **The experimental protocol** (claims and evidence, student contract, input domain, training,
 baselines, evaluation tiers, statistics, decontamination, ablations, run order) is in
 [docs/protocol.md](docs/protocol.md). The distillation methods from the literature (function matching, manifold
-distillation, intermediate layers, weight multiplexing) and their studies: [docs/methods.md](docs/methods.md).
+distillation, intermediate layers, weight multiplexing) and their studies: [docs/methods.md](docs/methods.md). Looped
+students (a block of layers applied again): [docs/looped.md](docs/looped.md). Quantization (PTQ, quantization-aware
+distillation, the W8A8 teacher): [docs/quantization.md](docs/quantization.md).
 
 ## The teacher
 
@@ -104,7 +106,7 @@ run_fidelity.py  run_probe.py  run_eval.py  run_lmms_eval.py  run_profile.py  ru
 scripts/  eval_general.sh  aggregate_results.py    # E3 general suite; paper tables with CIs
 scripts/  paths.sh  check_data.py  slurm/                       # data layout, status, batch jobs (submit_data_pipeline.sh)
 make_datasets/prepare_all.sh                       # every dataset: download -> processed, in order
-docs/  protocol.md  preliminary.md  shrink_study.md  setup_cscs.md  design.md  corpus.md  datasets.md  metrics.md  quantization.md  memory.md
+docs/  protocol.md  preliminary.md  shrink_study.md  setup_cscs.md  design.md  corpus.md  datasets.md  metrics.md  quantization.md  memory.md  looped.md
 ```
 
 ## Install
@@ -257,8 +259,8 @@ RAW_ROOT=/data/raw LMDB_ROOT=/data/lmdb CORPUS_ROOT=/data/corpus WORKERS=32 bash
 pytest
 ```
 
-480 tests, offline (tiny random Gemma 4). Two of them need a GPU and skip without one: PTQ on the GPU, as the jobs
-run it. Run the suite on a GPU node once per environment (`docs/setup_cscs.md`). They cover:
+524 tests, offline (tiny random Gemma 4). Two of them need a GPU and skip without one: PTQ on the GPU, as the jobs
+run it. One needs `lmms-eval` (installed on the cluster) and skips without it. Run the suite on a GPU node once per environment (`docs/setup_cscs.md`). They cover:
 
 * geometry parity with `Gemma4ImageProcessor`;
 * teacher/student shape parity for every family;
@@ -284,14 +286,27 @@ run it. Run the suite on a GPU node once per environment (`docs/setup_cscs.md`).
     format, weight scale and activation calibration;
   * PTQ exports (RTN, MSE, GPTQ, Qronos) reloaded exactly, QAT starting from them, the W8A8 teacher equal to
     transformers' own load of Google's tower;
+  * QAT from the floating-point student: its weights, Brevitas' QAT quantizers (absmax weight scales, learned log2
+    activation scales, the only trainable quantizer parameters), calibration equal to PTQ's `rtn-pct` (the same scales
+    and caps, step 0 equal to its model), on the images `scripts/ptq.py` calibrates on (the same manifest, from the
+    run's own configuration, the RNG left untouched), gradients and training in the recipe's loop, resuming from a
+    state dict, exports exact in Google's layout; and `run_distill.py` end to end in the grid's recipe (offline), fresh
+    and resumed from its checkpoint;
   * `scripts/ptq.py` end to end with every method, on the CPU and on the GPU (every tensor on the device);
   * calibration and selection images drawn from the runs' own train / val splits, and from the mixture they trained
     on (preliminary runs: without the components not on disk, on the corpus they read);
 * bf16 casts keeping RoPE frequency tables in fp32, as transformers loads them;
+* looped students (`docs/looped.md`): at step 0, the untied block's student applied again, bit for bit; shared modules
+  stored, exported and trained once (summed gradients); every layer's own norms; a looped run of the grid's recipe
+  end to end (offline), its step 0 the untied block's run's step 0;
+* the study launcher, `check_study.py`, `raw_scores.py` and `plot_study.py` for the QAT and looped studies: each run
+  the recipe of its floating-point untied run but for its variant;
 * the per-operation memory model (`docs/memory.md`):
   * the DroNet memory sheet reproduced exactly;
   * the student's own linears and norms, in order and shape;
   * its MACs (PyTorch's FLOP counter);
   * its parameters and weight bytes: the exports' bytes and Google's bf16 and W8A8 towers;
+  * shared weights (looped students, multiplexing without transforms) stored once, the operations and peaks of the
+    unshared student of the same depth;
   * its peak, checked by hand, and equal to the byte to eager PyTorch's live tensors (fp32 and bf16) minus the listed
     tensors eager adds.

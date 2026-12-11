@@ -115,6 +115,26 @@ def test_new_runs_must_have_the_seed0_recipe(tmp_path):
     assert "train    " + P + "L8_D384_x1-none-random_s0 (new)" in r.stderr
 
 
+def test_qat_and_loop_runs_must_have_the_float_runs_recipe(tmp_path):
+    """QAT runs (--study qat) and looped runs (--study loop) take the recipe of the seed-0 floating-point untied run of
+    their depth and width, but for student.quant / student.qat_from and student.share_every / student.share_pattern."""
+    _seed0_run(tmp_path)
+    bin_, log = _fake_slurm(tmp_path)
+    ev = ["--evals", "lmms", "--lmms-steps", "first,last", "--lmms-tasks", "six", "--seeds", "0,1"]
+    for args, run in ((["--study", "qat", "--sizes", "8x384", "--formats", "w4a8"], f"{P}L8_D384_x1-none-w4a8qat_s0"),
+                      (["--study", "loop", "--sizes", "8x384", "--loop-blocks", "2"], f"{P}L8_D384_x4-none-loop_s1")):
+        r = _launch(tmp_path, "--account", "x", *args, *ev, bin_=bin_)
+        assert r.returncode == 3, r.stderr
+        assert f"RECIPE   {run} differs from {P}L8_D384_x1-none_s0: allow_missing_sources: true -> <unset>" in r.stderr
+        r = _launch(tmp_path, "--account", "x", *args, *ev, "--", "allow_missing_sources=true", bin_=bin_)
+        assert r.returncode == 0 and "RECIPE" not in r.stderr, r.stderr
+        assert f"train    {run} (new)" in r.stderr
+    trained = [ln.split(" ", 3)[3] for ln in log.read_text().splitlines() if ln.split()[1].startswith("ovlm-pack-")]
+    specs = "".join(open(p).read() for p in (tmp_path / "logs" / "packs").glob("*.txt"))
+    assert trained and "student.quant=w4a8 student.qat_from=float" in specs
+    assert "student.share_every=4 student.share_transform=none student.share_pattern=cycle" in specs
+
+
 def test_jobs_are_chains_of_attempts_and_evaluations_wait_for_training(tmp_path):
     _seed0_run(tmp_path)
     bin_, log = _fake_slurm(tmp_path)

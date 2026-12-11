@@ -104,21 +104,12 @@ def run_data(out: str, run: str) -> dict[str, Any] | None:
     definition, as :func:`onboard_vlm.quant.ptq.data_definition` gives them; ``None`` without a saved configuration."""
     from omegaconf import OmegaConf
 
+    from onboard_vlm.quant.ptq import data_of_config
+
     f = run_config_path(out, run)
     if not os.path.isfile(f):
         return None
-    cfg = OmegaConf.load(f)
-    dm = cfg.get("data_module")
-    if dm is None or dm.get("mixture") is None:
-        raise ValueError(f"{run}: not trained on the general-vision corpus mixture ({f} has no data_module.mixture): PTQ "
-                         "calibrates on the training mixture's images")
-    drop = dm.get("drop_groups")
-    missing = dm.get("allow_missing_sources", cfg.get("allow_missing_sources", False))
-    return {"mixture": {k: float(v) for k, v in OmegaConf.to_container(dm.mixture, resolve=True).items()},
-            "objects_source": cfg.get("objects_source", "imagenet1k"),
-            "drop_groups": list(OmegaConf.to_container(drop, resolve=True)) if drop is not None else [],
-            "corpus_split": OmegaConf.to_container(cfg.corpus_split, resolve=True),
-            "allow_missing_sources": bool(missing)}
+    return data_of_config(OmegaConf.load(f), f"{run} ({f})")
 
 
 def split_of_runs(out: str, runs: list[str], data_config: str | None) -> tuple[dict[str, Any] | None, list[str], bool]:

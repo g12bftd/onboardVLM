@@ -71,6 +71,14 @@ def train(cfg: DictConfig) -> None:
         trainer = pl.Trainer(**OmegaConf.to_container(cfg.trainer, resolve=True), logger=loggers, callbacks=callbacks)
         log.info("     metrics -> %s", getattr(loggers[0], "log_dir", cfg.io.base_output_path))
 
+    if cfg.training:  # QAT from the floating-point student: activation scales calibrated before step 0 (no-op otherwise)
+        from onboard_vlm.quant.qat import is_qat_from_float, prepare_for_training
+
+        if is_qat_from_float(getattr(task, "student", None)):
+            # every rank calibrates on the same images (DDP then broadcasts rank 0's parameters); rank 0 writes the report
+            with stage("QAT from float: calibrating the activation scales on PTQ's calibration images", log):
+                prepare_for_training(cfg, task, getattr(loggers[0], "log_dir", None) if trainer.is_global_zero else None)
+
     if cfg.training and cfg.get("validate_at_start"):
         with stage("Validation before training (step 0 of the learning curves)", log):
             trainer.validate(task, data_module)

@@ -19,7 +19,8 @@ from onboard_vlm.quant import brevitas_quant as bq
 from onboard_vlm.quant.exact import exact_fp32, run_in_exact_fp32
 from onboard_vlm.quant.formats import clipped_linears, int_range, logical_parameters, pack_weight, unpack_weight
 from onboard_vlm.quant.google import CLIP_BUFFERS, check_executor, load_google_vision_tower, restore_mismatched, to_executor
-from onboard_vlm.quant.ptq import methods_for, needs_data, parse_method, quantize_student, round_float_rest, student_tokens, verify_export
+from onboard_vlm.quant.ptq import (methods_for, needs_data, parse_method, quantize_student, round_float_rest, run_student, student_tokens,
+                                  verify_export)
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 
@@ -185,8 +186,9 @@ PTQ_CASES = [("w8a8", "rtn-clip"), ("w8a8", "mse-mse"), ("w4a8", "gptq-pct"), ("
              ("w8", "rtn"), ("w4", "gptq"), ("w2", "qronos")]
 
 
-@pytest.fixture(scope="module")
-def float_student():
+def _build(cfg):
+    """``build_student(cfg)`` from the tiny teacher with finite clip ranges, under seed 0 (the same teacher, hence the
+    same floating-point weights, for every config)."""
     from onboard_vlm.registry import build_student
     from onboard_vlm.teachers import gemma4
 
@@ -199,9 +201,14 @@ def float_student():
     gemma4.Gemma4Teacher.__init__ = init
     try:
         torch.manual_seed(0)
-        return build_student(STUDENT)
+        return build_student(cfg)
     finally:
         gemma4.Gemma4Teacher.__init__ = orig
+
+
+@pytest.fixture(scope="module")
+def float_student():
+    return _build(STUDENT)
 
 
 @pytest.fixture(scope="module")
@@ -330,6 +337,14 @@ def test_quantized_student_construction_errors(float_student, tmp_path):
         build_student({**STUDENT, "quant": "w8a8"})  # QAT starts from a quantized export
     with pytest.raises(ValueError, match="share_every"):
         build_student({**STUDENT, "quant": "w8a8", "share_every": 2})
+    with pytest.raises(ValueError, match="share_every"):
+        build_student({**STUDENT, "quant": "w8a8", "qat_from": "float", "share_every": 2, "share_pattern": "cycle", "share_transform": "none"})
+    with pytest.raises(ValueError, match="qat_from"):
+        build_student({**STUDENT, "quant": "w8a8", "qat_from": "ptq"})
+    with pytest.raises(ValueError, match="quant_calib_images"):
+        build_student({**STUDENT, "quant": "w8a8", "qat_from": "float", "quant_calib_images": 0})
+    with pytest.raises(ValueError, match="unset student.quant_init"):
+        build_student({**STUDENT, "quant": "w8a8", "qat_from": "float", "quant_init": str(tmp_path)})
     from onboard_vlm.students.io import save_student
 
     with pytest.raises(ValueError, match="floating point"):
@@ -390,6 +405,196 @@ def test_qat_trains_with_the_quantized_teacher(ptq_exports, tiny_cfg, tmp_path, 
     s, cfg = load_student(str(tmp_path / "e"))
     assert cfg["quant"] == "w4a8" and "quant_init" not in json.load(open(tmp_path / "e" / "student_config.json"))
     assert load_file(str(tmp_path / "e" / "student.safetensors"))[k].dtype == torch.uint8
+
+
+# ---------------------------------------------------------------------------------------------- QAT from the floating-point student
+def _qat_from_float(fmt, **kw):
+    return _build({**STUDENT, "quant": fmt, "qat_from": "float", **kw})
+
+
+def _round_unquantized(model):
+    """Every floating-point tensor outside the fake-quantized linears rounded to bf16, in place: what an export stores
+    (``export_tensors``: the quantized linears as integers and fp32 scales, the rest bf16)."""
+    inside = tuple(f"{n}." for n, _ in bq.fake_quant_linears(model))
+    with torch.no_grad():
+        for n, t in model.state_dict(keep_vars=True).items():
+            if t.is_floating_point() and not n.startswith(inside):
+                t.data.copy_(t.data.bfloat16().float())
+
+
+def _narrow_clip(model, lim=1e-4):
+    """A narrow output clip range on one linear (the same on every model built by ``_build``): calibration is capped there."""
+    for n, w in clipped_linears(model):
+        if n.endswith("layers.0.mlp.down_proj"):
+            w.output_min.fill_(-lim)
+            w.output_max.fill_(lim)
+            return
+    raise AssertionError("no layers.0.mlp.down_proj")
+
+
+@pytest.mark.parametrize("fmt", FORMATS)
+def test_qat_from_float_is_the_float_student_with_brevitas_quantizers(float_student, fmt):
+    """``qat_from: float``: the floating-point student the config builds (the same weights), its format's linears
+    Brevitas QAT layers: weight scales ``max |w| / (2^(b-1) - 1)`` per output channel of the current weights,
+    recomputed at every forward; one learned activation scale per quantized tensor (the only trainable quantizer
+    parameters; none for a weight-only format), unset until calibration."""
+    q = _qat_from_float(fmt)
+    f = get_format(fmt)
+    assert q.qat_from == "float" and q.quant_calib_images == 512 and len(bq.fake_quant_linears(q)) == 15
+    ref = dict(float_student.named_parameters())
+    plain = {n: p for n, p in q.named_parameters() if "_quant." not in n}
+    assert plain.keys() == ref.keys() and all(torch.equal(p, ref[n]) and p.requires_grad for n, p in plain.items())
+    learned = dict(bq.act_scale_parameters(q))
+    assert sorted(learned) == sorted(n for n, p in q.named_parameters() if "_quant." in n and p.requires_grad)
+    assert len(learned) == (2 * 15 - 1 if f.quantizes_activations else 0)  # the head's output feeds the float embedder
+    assert all(p.ndim < 2 for p in learned.values())  # AdamW: no weight decay (base_task: ndim >= 2 only)
+    assert bq.qat_needs_calibration(q) == f.quantizes_activations
+    sides = list(bq._act_sides(q))
+    assert len(sides) == len(learned)
+    for _, _, lin, side in sides:
+        with pytest.raises(RuntimeError, match="not set"):
+            bq.act_scale(getattr(lin, f"{side}_quant"))
+    for name, lin in bq.fake_quant_linears(q):  # dynamic absmax, exactly, also after the weights change
+        bits = f.head_bits if name == "head" else f.weight_bits
+        for _ in range(2):
+            want = lin.weight.detach().abs().amax(1, keepdim=True).clamp_min(1e-10) / (2 ** (bits - 1) - 1)  # zero rows (the head's): Brevitas' minimum
+            assert torch.equal(lin.quant_weight().scale.detach(), want), name
+            with torch.no_grad():
+                lin.weight[0].mul_(3.0)
+
+
+@pytest.mark.parametrize("narrow", [False, True])
+@pytest.mark.parametrize("fmt", FORMATS)
+def test_qat_from_float_calibration_is_ptqs(float_student, fmt, narrow):
+    """``prepare_qat_from_float`` calibrates as PTQ's ``rtn-pct`` (Brevitas' calibration on the floating-point model
+    with its clip ranges, ``pct``, capped at the clip scale): the same scales (within 2 ulp: stored as log2), the same
+    caps (``narrow``: one clip range narrower than the calibrated range); then the int8 grid replaces the clip ranges
+    (``a8``). With the floating-point rest rounded to bf16 as PTQ rounds it, the QAT student computes at step 0 what
+    PTQ's ``rtn-pct`` (weight-only: ``rtn``) model computes: exactly here; with a scale capped (saturating most of its
+    tensor), to the scale's ulp."""
+    a8 = get_format(fmt).quantizes_activations
+    q, p = _qat_from_float(fmt), copy.deepcopy(float_student)
+    if narrow:
+        for m in (q, p):
+            _narrow_clip(m)
+    round_float_rest(q)
+    k = "encoder.encoder.layers.0.mlp.down_proj"
+    cap = bq.clip_scale(dict(clipped_linears(q))[k], "output")
+    batches = [patches(i) for i in range(4)]
+    with exact_fp32():
+        report = bq.prepare_qat_from_float(q, fmt, batches, run_student)
+    ptq = quantize_student(p, fmt, "rtn-pct" if a8 else "rtn", batches, "cpu")
+    assert report["quantized_linears"] == 15 and report["activation_scales"] == (29 if a8 else 0)
+    assert not bq.qat_needs_calibration(q)
+    if a8:
+        assert report["calibration"] == ptq["calibration"] and (report["calibration"]["capped_at_clip_scale"] > 0) == narrow
+        want = {f"{n}.{side}": bq.act_scale(getattr(lin, f"{side}_quant")) for n, _, lin, side in bq._act_sides(p)}
+        assert report["scales"].keys() == want.keys()
+        assert all(abs(report["scales"][n] - want[n]) <= 2 * 2.0**-23 * want[n] for n in want)
+        assert (want[f"{k}.output"] == float(torch.tensor(cap, dtype=torch.float32))) == narrow  # the narrowed clip range caps the scale
+    else:
+        assert "calibration" not in report and "scales" not in report
+    assert all(w.use_clipped_linears != a8 for _, w in clipped_linears(q))  # finalize, as PTQ
+    with torch.no_grad(), exact_fp32():
+        for b in [*batches, patches(9, 48, 192)]:
+            x, y = student_tokens(q, b), student_tokens(p, b)
+            assert torch.equal(x, y) if not (narrow and a8) else float(((x - y) ** 2).sum() / (y**2).sum()) < 1e-12
+
+
+@pytest.mark.parametrize("fmt", ["w8a8", "w4a8", "w4"])
+def test_qat_from_float_learns_resumes_and_exports(float_student, fmt, tmp_path):
+    """Gradients reach the weights and every activation scale (straight-through estimator: LSQ's gradient) and a step
+    changes them; a state dict (Lightning's checkpoint) restores the trained scales into a student prepared without
+    calibration (resuming); the export is Google's layout, loads into Google's executor and computes exactly what the
+    QAT student computes with its floating-point rest in bf16 (what every export stores)."""
+    from onboard_vlm.students.io import load_student, save_student
+
+    a8 = get_format(fmt).quantizes_activations
+    batches = [patches(i) for i in range(4)]
+    q = _qat_from_float(fmt)
+    with exact_fp32():
+        bq.prepare_qat_from_float(q, fmt, batches, run_student)
+    q.train()
+    opt = torch.optim.AdamW(q.parameters(), lr=1e-2, weight_decay=0.0)
+    before = {n: p.detach().clone() for n, p in q.named_parameters()}
+    for b in batches[:2]:
+        opt.zero_grad()
+        student_tokens(q, b).pow(2).mean().backward()
+        learned = dict(bq.act_scale_parameters(q))
+        assert all(p.grad is not None and torch.isfinite(p.grad).all() and float(p.grad.abs()) > 0 for p in learned.values())
+        opt.step()
+    after = dict(q.named_parameters())
+    assert all(not torch.equal(before[n], after[n]) for n in learned)
+    assert not torch.equal(before["encoder.encoder.layers.0.self_attn.q_proj.linear.weight"], after["encoder.encoder.layers.0.self_attn.q_proj.linear.weight"])
+    assert all(torch.equal(before[n], p) for n, p in after.items() if "_quant." in n and n not in learned)  # nothing else in the quantizers
+    q.eval()
+    r = _qat_from_float(fmt)  # resuming: built, finalized without calibration, then the checkpoint's state dict
+    report = bq.prepare_qat_from_float(r, fmt, None, run_student)
+    assert report.get("calibration") == ("none: the activation scales are loaded with the checkpoint" if a8 else None)
+    assert bq.qat_needs_calibration(r) == a8
+    r.load_state_dict(q.state_dict(), strict=True)
+    assert not bq.qat_needs_calibration(r)
+    with torch.no_grad(), exact_fp32():
+        for b in batches:
+            assert torch.equal(student_tokens(r, b), student_tokens(q, b))
+    save_student(str(tmp_path / "e"), q, {**STUDENT, "quant": fmt, "qat_from": "float", "quant_calib_images": 512})
+    cfg = json.load(open(tmp_path / "e" / "student_config.json"))
+    assert cfg["quant"] == fmt and not {"qat_from", "quant_calib_images", "quant_exec"} & cfg.keys()
+    e, _ = load_student(str(tmp_path / "e"))
+    assert sum(type(m).__name__ == "QuantizedLinear" for m in e.modules()) == 15
+    ref = copy.deepcopy(q)
+    _round_unquantized(ref)
+    check = verify_export(ref, e, float_student, [*batches, patches(9, 48, 192)])
+    assert check["ok"] and check["exactly_equal_fraction"] == 1.0 and check["executor_vs_brevitas_relative_mse"] == 0.0
+    t = load_file(str(tmp_path / "e" / "student.safetensors"))
+    ptq = load_file(os.path.join(_any_ptq_export(fmt, tmp_path), "student.safetensors"))
+    assert t.keys() == ptq.keys() and all(t[n].dtype == ptq[n].dtype and t[n].shape == ptq[n].shape for n in t)  # PTQ's layout
+
+
+def _any_ptq_export(fmt, tmp_path):
+    from onboard_vlm.students.io import save_student
+
+    s = _build(STUDENT)
+    quantize_student(s, fmt, "rtn-pct" if get_format(fmt).quantizes_activations else "rtn", [patches(i) for i in range(2)], "cpu")
+    save_student(str(tmp_path / "ptq"), s, {**STUDENT, "quant": fmt})
+    return str(tmp_path / "ptq")
+
+
+@pytest.mark.parametrize("precision", ["32-true", "bf16-mixed"])
+def test_qat_from_float_trains_in_the_recipe(tiny_cfg, tmp_path, precision):
+    """The distillation recipe's training loop (EmbeddingDistillationTask, AdamW, activation checkpointing as in every
+    study run), W4A8 QAT from the floating-point student, calibrated first (as run_distill.py does): the weights and
+    the activation scales train (no weight decay on the scales), the export is Google's layout."""
+    import pytorch_lightning as pl
+    from torch.utils.data import DataLoader
+
+    from onboard_vlm.data.collator import DualViewCollator
+    from onboard_vlm.data.datasets import SyntheticVQADataset
+    from onboard_vlm.students.io import load_student
+    from onboard_vlm.tasks import EmbeddingDistillationTask
+
+    tiny = {"vision_hidden": 48, "vision_layers": 3}
+    hp = {"teacher": {"name": "gemma4", "tiny": tiny, "dtype": "float32"},
+          "student": {**STUDENT, "tiny": tiny, "quant": "w4a8", "qat_from": "float", "grad_checkpointing": True},
+          "criterion": [{"name": "token_feature", "metric": "mse", "normalize": "none"}], "layer_map": {}, "cache_root": None}
+    task = EmbeddingDistillationTask(hp, optimizer={"lr": 1e-3, "weight_decay": 0.05})
+    with exact_fp32():
+        bq.prepare_qat_from_float(task.student, "w4a8", [patches(i) for i in range(4)], run_student)
+    learned = dict(bq.act_scale_parameters(task.student))
+    before = {n: p.detach().clone() for n, p in task.student.named_parameters()}
+    dl = DataLoader(SyntheticVQADataset(8), batch_size=4, collate_fn=DualViewCollator([70], train=True))
+    trainer = pl.Trainer(max_steps=3, accelerator="cpu", logger=False, enable_checkpointing=False, enable_progress_bar=False,
+                         enable_model_summary=False, num_sanity_val_steps=0, precision=precision)
+    trainer.fit(task, dl)
+    decayed = {id(p) for g in trainer.optimizers[0].param_groups if g["weight_decay"] > 0 for p in g["params"]}
+    assert len(learned) == 29 and decayed and not decayed & {id(p) for p in learned.values()}
+    after = dict(task.student.named_parameters())
+    assert all(not torch.equal(before[n], after[n]) and torch.isfinite(after[n]).all() for n in learned)
+    k = "encoder.encoder.layers.0.self_attn.q_proj.linear.weight"
+    assert not torch.equal(before[k], after[k]) and torch.isfinite(after[k]).all()
+    task.export(str(tmp_path / "e"))
+    s, cfg = load_student(str(tmp_path / "e"))
+    assert cfg["quant"] == "w4a8" and load_file(str(tmp_path / "e" / "student.safetensors"))[k].dtype == torch.uint8
 
 
 # ---------------------------------------------------------------------------------------------- Google's W8A8 teacher

@@ -13,7 +13,7 @@ import pytest
 import torch
 import yaml
 from conftest import QUANT_STUDENT as STUDENT
-from conftest import DEVICES, set_clip_ranges
+from conftest import DEVICES, LIT_OFFLINE, set_clip_ranges
 from safetensors.torch import load_file
 
 from onboard_vlm.data.corpus import ImageCorpusDataset
@@ -408,3 +408,171 @@ def test_check_study_ptq(ptq_root):
     r = _check(out, "ptq_select")
     fails = [ln for ln in r.stdout.splitlines() if ln.startswith("FAIL")]
     assert r.returncode == 1 and len(fails) == 8 and all(f"NOT from trajectories/{RUN}/step_00000010" in ln for ln in fails)
+
+
+# ---------------------------------------------------------------------------------------------- QAT from float: PTQ's images
+def _run_cfg(c, data_yaml=DATA_YAML, allow_missing=False):
+    """The parts of a run's composed configuration that QAT's calibration reads (corpus, split, data module, budgets)."""
+    from omegaconf import OmegaConf
+
+    return OmegaConf.create({"corpus_root": str(c), "corpus_split": SPLIT, "objects_source": "imagenet1k", "allow_missing_sources": allow_missing,
+                             "train_budgets": [70], "data_module": {**yaml.safe_load(data_yaml), "allow_missing_sources": "${allow_missing_sources}"}})
+
+
+def _qat_student(quant="w8a8"):
+    from onboard_vlm.registry import build_student
+
+    torch.manual_seed(0)
+    return build_student({**STUDENT, "quant": quant, "qat_from": "float", "quant_calib_images": 6})
+
+
+def test_qat_from_float_calibrates_on_ptqs_images(ptq_root, corpus, tmp_path):
+    """QAT from the floating-point student (onboard_vlm/quant/qat.py, which run_distill.py calls before training): the
+    activation scales are calibrated on the images scripts/ptq.py calibrates the same run's PTQ exports on (seed 0, the
+    run's training budgets, split definition and mixture, read from the run's own configuration; here the ptq.json of
+    the 6-image PTQ exports), as those batches give them; the training stream's RNG state is left as it was; the report
+    is written next to metrics.csv; resuming skips calibration (the scales come with the checkpoint). check_study.py
+    --study qat finds the same images and the floating-point recipe."""
+    from types import SimpleNamespace
+
+    from omegaconf import OmegaConf
+
+    from onboard_vlm.quant import brevitas_quant as bq
+    from onboard_vlm.quant.exact import exact_fp32
+    from onboard_vlm.quant.ptq import run_student
+    from onboard_vlm.quant.qat import calibration_images, prepare_for_training
+
+    out, _ = ptq_root
+    c, dc = corpus
+    want = {json.load(open(out / "students" / t / "ptq.json"))["calibration"]["manifest_sha256"] for t in TARGETS}
+    assert len(want) == 1
+    cfg = _run_cfg(c)
+    manifest, info, _ = calibration_images(cfg, 6)
+    assert {info["manifest_sha256"]} == want and (info["images"], info["seed"], info["split"], info["budgets"]) == (6, 0, "train", [70])
+    assert manifest == calibration_manifest(str(c), 6, 0, (70,), data_config=str(dc), split_def=SPLIT)
+    m_z, info_z, _ = calibration_images(_run_cfg(c, DATA_YAML_Z, allow_missing=True), 6)  # a preliminary run: z not on disk, left out
+    dz = tmp_path / "data_z.yaml"
+    dz.write_text(DATA_YAML_Z)
+    assert m_z == calibration_manifest(str(c), 6, 0, (70,), data_config=str(dz), split_def=SPLIT, allow_missing_sources=True)
+    assert [x["name"] for x in info_z["left_out"]] == ["z"] and info_z["allow_missing_sources"] is True
+    run = PREFIX + "L2_D24_x1-none-w8a8qat_s0"
+    log_dir = out / "logs" / "onboard_vlm" / run  # Lightning's CSVLogger directory: <output_root>/logs/<tag>/<run_id>
+    student = _qat_student()
+    torch.manual_seed(123)
+    rng = torch.get_rng_state()
+    report = prepare_for_training(cfg, SimpleNamespace(student=student), str(log_dir))
+    assert torch.equal(torch.get_rng_state(), rng)
+    assert json.load(open(log_dir / "qat_calibration.json")) == json.loads(json.dumps(report))
+    assert report["calibration_images"]["manifest_sha256"] in want and report["calibration"]["batches"] == 6
+    assert not bq.qat_needs_calibration(student) and next(student.parameters()).device.type == "cpu"
+    ref = _qat_student()
+    with exact_fp32():
+        direct = bq.prepare_qat_from_float(ref, "w8a8", calibration_batches(manifest, str(c), "cpu", data_config=str(dc), split_def=SPLIT), run_student)
+    assert report["scales"] == direct["scales"]
+    resume = OmegaConf.merge(cfg, {"resume_ckpt": "/x/last.ckpt"})
+    with pytest.raises(ValueError, match="validate_at_start=false"):
+        prepare_for_training(OmegaConf.merge(resume, {"validate_at_start": True}), SimpleNamespace(student=_qat_student()), str(tmp_path / "r"))
+    r = prepare_for_training(resume, SimpleNamespace(student=_qat_student()), str(tmp_path / "r"))
+    assert r["calibration"].startswith("none") and not (tmp_path / "r").exists()
+    w = prepare_for_training(cfg, SimpleNamespace(student=_qat_student("w4")), str(tmp_path / "w"))  # weight-only: nothing to calibrate
+    assert w["activation_scales"] == 0 and "calibration_images" not in w
+    from onboard_vlm.registry import build_student
+
+    assert prepare_for_training(cfg, SimpleNamespace(student=build_student(STUDENT)), str(tmp_path / "f")) is None  # floating point
+    # check_study.py --study qat: the run's recipe is its floating-point run's, its images PTQ's
+    h = out / "hydra" / "distill" / run / ".hydra"
+    h.mkdir(parents=True)
+    base = yaml.safe_load(open(out / "hydra" / "distill" / RUN / ".hydra" / "config.yaml"))
+    base["student"].update(quant="w8a8", qat_from="float")
+    yaml.safe_dump(base, open(h / "config.yaml", "w"))
+    r = _check(out, "qat", "--formats", "w8a8")
+    lines = r.stdout.splitlines()
+    assert any(ln.startswith("PASS  recipe") and f"{run}: w8a8 QAT from float, otherwise the floating-point recipe" in ln for ln in lines), r.stdout
+    assert any(ln.startswith("PASS  calibration") and f"{run}: the images its size's PTQ exports were calibrated on (6 images" in ln for ln in lines)
+    assert any(ln.startswith("PASS  calibration") and "1 QAT run(s): 6 train images (seed 0" in ln for ln in lines)
+    assert r.returncode == 1 and any(ln.startswith("FAIL  complete") and "0 of 1 runs trained" in ln for ln in lines)  # not trained here
+    base["corpus_split"]["split_seed"] = 1
+    yaml.safe_dump(base, open(h / "config.yaml", "w"))
+    rep = json.load(open(log_dir / "qat_calibration.json"))
+    rep["calibration_images"]["manifest_sha256"] = "0" * 64
+    json.dump(rep, open(log_dir / "qat_calibration.json", "w"))
+    fails = [ln for ln in _check(out, "qat", "--formats", "w8a8").stdout.splitlines() if ln.startswith("FAIL")]
+    assert any(f"{run}: corpus_split.split_seed: 0 -> 1" in ln for ln in fails)
+    assert any(f"{run}: NOT the images its size's PTQ exports were calibrated on" in ln for ln in fails)
+
+
+def _data_module_ab(conf):
+    """config/data_module/general_vision.yaml with this corpus's two sources as its mixture (and val / test entries):
+    the training data definition of ``DATA_YAML``, in a data module run_distill.py composes."""
+    dm = yaml.safe_load(open(os.path.join(ROOT, "config", "data_module", "general_vision.yaml")))
+    roots = ["${corpus_root}/a", "${corpus_root}/b"]
+    dm.update(yaml.safe_load(DATA_YAML))
+    dm["val"] = [{"name": "image_corpus", "split": "val", "limit": 4, "group": "g", "root": roots}]
+    dm["test"] = [{"name": "image_corpus", "split": "test", "limit": 4, "group": "g", "root": roots}]
+    (conf / "data_module").mkdir(parents=True)
+    yaml.safe_dump(dm, open(conf / "data_module" / "ab.yaml", "w"))
+
+
+def test_run_distill_trains_qat_from_float_on_a_corpus(corpus, tmp_path):
+    """run_distill.py end to end with ``student.quant=w4a8 student.qat_from=float`` on a finalized corpus, in the grid's
+    recipe (``+experiment=lit/base``; tiny teacher, CPU, 70 tokens: LIT_OFFLINE): before the
+    validation at step 0, the 29 activation scales are calibrated on PTQ's calibration images of the run's own data
+    definition (qat_calibration.json next to metrics.csv); the run trains with the fake-quantized student and exports
+    it in Google's int layout (loads as a quantized student, no QAT keys in its config)."""
+    import csv as _csv
+
+    from onboard_vlm.students.io import load_student
+
+    c, dc = corpus
+    conf = tmp_path / "conf"
+    _data_module_ab(conf)
+    out = tmp_path / "out"
+    env = {**os.environ, "PYTHONPATH": ROOT + os.pathsep + os.environ.get("PYTHONPATH", "")}
+    cmd = [sys.executable, os.path.join(ROOT, "run_distill.py"), *LIT_OFFLINE, f"hydra.searchpath=[file://{conf}]", "data_module=ab",
+           "student.num_hidden_layers=2", "student.hidden_size=24", "student.quant=w4a8", "student.qat_from=float", "student.quant_calib_images=6",
+           "experiment_name=lit_qat-w4a8", f"corpus_root={c}", "corpus_split.val_fraction=0.3", "corpus_split.test_fraction=0.2", f"output_root={out}"]
+    r = subprocess.run(cmd, capture_output=True, text=True, env=env, cwd=ROOT)
+    assert r.returncode == 0, r.stdout[-3000:] + r.stderr[-5000:]
+    assert "QAT from float: calibrating the activation scales" in r.stdout + r.stderr
+    metrics = next(out.glob("logs/onboard_vlm/*/metrics.csv"))
+    report = json.load(open(metrics.parent / "qat_calibration.json"))
+    want = calibration_manifest(str(c), 6, 0, (70,), data_config=str(dc), split_def=SPLIT)
+    info = report["calibration_images"]
+    assert info["manifest_sha256"] == manifest_sha256(want) and (info["images"], info["budgets"], info["split_definition"]) == (6, [70], SPLIT)
+    assert (report["format"], report["quantized_linears"], report["activation_scales"], report["calibration"]["batches"]) == ("w4a8", 15, 29, 6)
+    assert info["mixture"] == MIX and info["corpus_root"] == os.path.abspath(str(c))
+    rows = list(_csv.DictReader(open(metrics)))
+    assert [x for x in rows if x["step"] == "0" and x.get("val/fid_lm_mse")] and [x for x in rows if x.get("train/total")]
+    exp = next(out.glob("students/*/student_config.json")).parent
+    cfg = json.load(open(exp / "student_config.json"))
+    assert cfg["quant"] == "w4a8" and not {"qat_from", "quant_calib_images", "quant_exec"} & set(cfg)
+    from safetensors.torch import load_file
+
+    assert any(t.dtype == torch.uint8 for t in load_file(str(exp / "student.safetensors")).values())  # packed int4 weights
+    traj = next(out.glob("trajectories/*/step_00000000"))  # the step-0 export: the calibrated student, quantized
+    assert json.load(open(traj / "student_config.json"))["quant"] == "w4a8"
+    assert any(t.dtype == torch.uint8 for t in load_file(str(traj / "student.safetensors")).values())
+    student, _ = load_student(str(exp))
+    from conftest import patches
+
+    from onboard_vlm.quant.ptq import student_tokens
+
+    assert getattr(student, "quant", None) == "w4a8"
+    with torch.no_grad():
+        assert torch.isfinite(student_tokens(student, patches(0))).all()
+    # resumed as run_pack.sbatch resumes a run: the scales come with the checkpoint, the report is the first run's
+    ckpt = next(out.glob("checkpoints/*/last.ckpt"))
+    first = (metrics.parent / "qat_calibration.json").read_text()
+    sd = torch.load(ckpt, map_location="cpu", weights_only=False)["state_dict"]
+
+    def scales(state):
+        return {k: v for k, v in state.items() if ("input_quant." in k or "output_quant." in k) and k.endswith(".scaling_impl.value")}
+
+    assert len(scales(sd)) == 29
+    r = subprocess.run([*cmd, "trainer.max_steps=4", f"resume_ckpt='{ckpt}'", "validate_at_start=false"], capture_output=True, text=True, env=env, cwd=ROOT)
+    assert r.returncode == 0, r.stdout[-3000:] + r.stderr[-5000:]
+    assert "none: the activation scales are loaded with the checkpoint" in r.stdout + r.stderr
+    assert (metrics.parent / "qat_calibration.json").read_text() == first
+    assert max(int(x["step"]) for x in _csv.DictReader(open(metrics)) if x.get("train/total")) > 2
+    sd4 = torch.load(ckpt, map_location="cpu", weights_only=False)["state_dict"]
+    assert sd4.keys() == sd.keys() and any(not torch.equal(v, sd[k]) for k, v in scales(sd4).items())  # still learned

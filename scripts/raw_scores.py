@@ -5,10 +5,12 @@ Google's whole on-device model (its -qat-mobile checkpoint through lmms-eval's G
 own Gemma 4 (``--study checks``), the blind control (grey images), the constant answers (``--study checks``), then one
 row per student size, initialisation (teacher / random), teacher precision (``T``: fp, or w8a8 = distilled from
 Google's W8A8 teacher), student precision (``S``: fp, or the format of its post-training quantization, ``--study ptq``:
-w8a8, w4a8, w2a8, w8, w4, w2), PTQ method (``Q``: <weights>-<activations>, -c<n> / -cs<seed> for another calibration
-set; scripts/ptq.py), training method (``M``: bp = backpropagation, mezo / mezo-nh = MeZO on every parameter / on norms
+w8a8, w4a8, w2a8, w8, w4, w2, or of its quantization-aware distillation, ``--study qat``), PTQ method (``Q``:
+<weights>-<activations>, -c<n> / -cs<seed> for another calibration set; scripts/ptq.py; ``QAT`` for quantization-aware
+distillation from the floating-point student), training method (``M``: bp = backpropagation, mezo / mezo-nh = MeZO on every parameter / on norms
 + head, ridge = closed-form head; ``--study zo``), snapshot (step 0 = before training, final = the last export of a
-finished run, step <n> otherwise) and seed, with a
+finished run, step <n> otherwise) and seed, with a looped student (``--study loop``) named ``<L>x<D> loop<k>`` (a block
+of k distinct layers applied L / k times), with a
 plain mean +- sd over seeds after each group of more than one seed. No statistics beyond that (``scripts/lmms_stats.py``).
 Each score is lmms-eval's own headline metric of the task (``onboard_vlm/eval/suites.py``), read from its results
 file. ``~`` after a score: fewer questions than the full split (an ``--limit`` run); ``-``: not evaluated. ``params``:
@@ -47,6 +49,7 @@ from onboard_vlm.utils.paths import project_env  # noqa: E402
 
 METHODS = {None: "bp", "-mezo": "mezo", "-mezonh": "mezo-nh", "-ridge": "ridge"}  # run-name suffix -> training method
 PTQ = r"(?:-(w[248](?:a8)?)ptq-((?:rtn|mse|gptq|qronos)(?:-(?:clip|pct|mse|max))?(?:-c\d+)?(?:-cs\d+)?))?"  # scripts/ptq.py's names
+QAT = r"(?:-(w[248](?:a8)?)qat)?"  # quantization-aware distillation from the floating-point student (onboard_vlm/quant/qat.py)
 FORMATS = ("w8a8", "w4a8", "w2a8", "w8", "w4", "w2")
 SHORT = {"textvqa_val": "TextVQA", "chartqa": "ChartQA", "pope": "POPE", "cv_bench_2d": "CVB-2D", "cv_bench_3d": "CVB-3D",
          "vizwiz_vqa_val": "VizWiz"}
@@ -74,7 +77,8 @@ def main() -> None:
     p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     p.add_argument("--root", default=None, help="output root (default: $ONBOARD_VLM_OUT of scripts/paths.sh)")
     p.add_argument("--tasks", default="six", help="lmms-eval tasks or sets of suites.TASK_SETS, comma-separated")
-    p.add_argument("--prefix", default="lit_e2b_it_full280_mse_mx0.0_", help="runs: <prefix>lr<lr>_L<n>_D<n>_x1-none[-random]_s<seed>")
+    p.add_argument("--prefix", default="lit_e2b_it_full280_mse_mx0.0_", help="runs: <prefix>lr<lr>_L<n>_D<n>_x1-none[-random]_s<seed> "
+                   "(and the PTQ, QAT, looped and MeZO / ridge variants)")
     p.add_argument("--teacher", default="e2b", help="trajectories/_teacher_<key> holds the teacher and blind references "
                    "(and _teacher_<key>_w8a8 Google's W8A8 teacher's)")
     p.add_argument("--csv", default=None, help="default: <root>/tables/raw_scores.csv")
@@ -103,52 +107,60 @@ def main() -> None:
     for d in sorted(glob.glob(os.path.join(out_root, "lmms_eval", "dummy", "*"))):
         if os.path.isdir(d):
             rows.append(row(1, f"always '{os.path.basename(d)}'", scores(d, tasks)))
-    exact: dict[tuple[int, int], int] = {}  # (layers, width) -> parameters of the export
-    configs: dict[tuple[int, int], dict] = {}  # (layers, width) -> student_config.json of an export (the architecture)
-    wbytes: dict[tuple[int, int, str], int] = {}  # (layers, width, bf16 | w8a8 | w4a8 | w2a8) -> bytes of the deployed weights
+    # an architecture: (layers, width, distinct layers): a looped student (-loop, x<k>) has layers / k distinct layers
+    exact: dict[tuple[int, int, int], int] = {}  # architecture -> parameters of the export
+    configs: dict[tuple[int, int, int], dict] = {}  # architecture -> student_config.json of an export
+    wbytes: dict[tuple[int, int, int, str], int] = {}  # (architecture, bf16 | w8a8 | ...) -> bytes of the deployed weights
     # runs of either teacher precision: the W8A8 teacher's key is the teacher's + "_w8a8" (lit_e2b_it_w8a8_...)
     key = re.match(r"lit_([a-z0-9]+_it)_", a.prefix)
     prefixes = [a.prefix] + ([a.prefix.replace(key.group(1), key.group(1) + "_w8a8", 1)] if key else [])
-    pat = re.compile("(" + "|".join(map(re.escape, prefixes)) + r")lr([\d.]+)_L(\d+)_D(\d+)_x1-none(-random)?" + PTQ + r"(-mezo|-mezonh|-ridge)?_s(\d+)")
+    pat = re.compile("(" + "|".join(map(re.escape, prefixes)) + r")lr([\d.]+)_L(\d+)_D(\d+)_x(\d+)-none(-random)?(-loop)?" + PTQ + QAT
+                     + r"(-mezo|-mezonh|-ridge)?_s(\d+)")
     for run in sorted(glob.glob(os.path.join(out_root, "trajectories", "lit_*"))):
         m = pat.fullmatch(os.path.basename(run))
-        if not m:
+        if not m or (m.group(5) != "1") != bool(m.group(7)):  # shared weights: the looped students only
             continue
-        pre, lr, L, D, rand, fmt, pm, zo, seed = m.groups()
-        tq, sq = "fp" if pre == a.prefix else "w8a8", fmt or "fp"
+        pre, lr, L, D, k, rand, loop, fmt, pm, qfmt, zo, seed = m.groups()
+        tq, sq = "fp" if pre == a.prefix else "w8a8", fmt or qfmt or "fp"
+        pm = "QAT" if qfmt else pm
+        arch = (int(L), int(D), int(L) // int(k))
         steps = sorted(glob.glob(os.path.join(run, "step_*")))
         trained = os.path.isfile(os.path.join(out_root, "students", os.path.basename(run), "student.safetensors"))
         for i, st in enumerate(steps):
             try:
-                configs.setdefault((int(L), int(D)), json.load(open(os.path.join(st, "student_config.json"))))
+                configs.setdefault(arch, json.load(open(os.path.join(st, "student_config.json"))))
             except (OSError, ValueError):
                 pass
-            try:  # the same for every initialisation, seed and step of a size (shared weights counted once)
+            try:  # the same for every initialisation, seed and step of an architecture (shared weights counted once)
                 stats = json.load(open(os.path.join(st, "student_stats.json")))
-                exact.setdefault((int(L), int(D)), int(stats["parameters"]))
+                exact.setdefault(arch, int(stats["parameters"]))
                 for fmt, b in (stats.get("weight_bytes") or {}).items():
                     if b:
-                        wbytes.setdefault((int(L), int(D), fmt), int(b))
+                        wbytes.setdefault((*arch, fmt), int(b))
             except (OSError, ValueError, KeyError, TypeError):
                 pass
             sc = scores(os.path.join(st, "eval", "lmms"), tasks)
             if sc:
                 step = int(os.path.basename(st)[5:])
                 snap = "step 0" if step == 0 else ("final" if i == len(steps) - 1 and trained else f"step {step}")
-                rows.append(row(2, f"{L}x{D}" + ("" if float(lr) == 0.001 or zo == "-ridge" else f" lr{lr}"), sc, "random" if rand else "teacher",
+                rows.append(row(2, f"{L}x{D}" + (f" loop{arch[2]}" if loop else "") + ("" if float(lr) == 0.001 or zo == "-ridge" else f" lr{lr}"), sc,
+                                "random" if rand else "teacher",
                                 tq, sq, snap, seed, METHODS[zo], pm or ""))
 
-    def size(model: str) -> tuple[int, int]:
-        L, D = model.split()[0].split("x")
-        return int(L), int(D)
+    def size(model: str) -> tuple[int, int, int]:
+        """The architecture of a row: (layers, width, distinct layers)."""
+        parts = model.split()
+        L, D = (int(x) for x in parts[0].split("x"))
+        return L, D, next((int(t[4:]) for t in parts[1:] if t.startswith("loop")), L)
 
     def params(model: str) -> int:
         """student_stats.json's, else the memory model's (exact, from an export's config), else an estimate."""
-        L, D = size(model)
-        if (L, D) in exact:
-            return exact[L, D]
-        m = memory((L, D), "fp")
-        return m["params"] if m else 16 * L * D * D + 2 * 10240 * D + 768 * D  # estimate: blocks + position table + patch embedding
+        key = size(model)
+        if key in exact:
+            return exact[key]
+        m = memory(key, "fp")
+        _, D, b = key
+        return m["params"] if m else 16 * b * D * D + 2 * 10240 * D + 768 * D  # estimate: blocks + position table + patch embedding
 
     def params_known(model: str) -> bool:
         return size(model) in exact or spec(size(model)) is not None
@@ -159,7 +171,7 @@ def main() -> None:
     specs: dict = {}
 
     def spec(key):
-        """The architecture of a size (``(layers, width)``) or of the teacher (``"teacher"``), from an export's config;
+        """The architecture of a size (``(layers, width, distinct layers)``) or of the teacher (``"teacher"``), from an export's config;
         ``None`` when no export of it has one (or its teacher's config is not available)."""
         if key not in specs:
             specs[key] = None
@@ -201,8 +213,8 @@ def main() -> None:
     head = (f"{'model':<27}{'params':>8}{'weights':>10}{'peak':>9}{'resident':>9}  {'init':<8}{'T':<5}{'S':<5}{'Q':<16}{'M':<8} {'snapshot':<12}{'seed':>4} "
             + "".join(f"{SHORT.get(t, t)[:9]:>10}" for t in tasks))
     print("raw lmms-eval scores (0-100); '-' = not evaluated, '~' after a score = fewer questions than the full split")
-    print("T: teacher precision (fp; w8a8 = Google's W8A8 teacher); S / Q: student precision (fp, or the format of its PTQ) / "
-          "PTQ method (scripts/ptq.py);")
+    print("T: teacher precision (fp; w8a8 = Google's W8A8 teacher); S / Q: student precision (fp, or the format of its PTQ / QAT) / "
+          "PTQ method (scripts/ptq.py) or QAT (quantization-aware distillation); <L>x<D> loop<k>: a block of k layers looped L / k times;")
     print("M: training method (bp = backpropagation, mezo, mezo-nh = MeZO on norms + head, ridge = closed-form head); "
           "weights: deployed bytes in MiB (bf16, or the quantized format)")
     print(f"peak: peak memory allocated by the vision encoder in MiB (every live tensor + the running operation's weights: DroNet / DORY; "

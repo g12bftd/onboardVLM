@@ -19,11 +19,20 @@ Initialisation (``init``):
   * The output head embeds the kept channels back at their teacher positions, scaled by
     ``sqrt(768 / hidden)`` to undo the pooler's ``sqrt(hidden)``.
 
-Weight multiplexing (``share_every = k``, MiniViT, Zhang et al., CVPR 2022): every ``k`` consecutive layers share one
-set of attention and MLP weights (stored once); each layer keeps its own RMSNorms (as MiniViT keeps LayerNorms
-unshared) and one per-layer transformation of its output, identity-initialised (``share_transform``: ``linear``, a
-``hidden x hidden`` linear layer, or ``dwconv``, a 3x3 depthwise convolution over the patch grid, MiniViT's choice for
-the MLP). With ``init: teacher``, a group's shared weights are those of the teacher layer its first layer inherits.
+Weight sharing (``share_every = s``), two patterns (``share_pattern``):
+
+* ``consecutive``: weight multiplexing (MiniViT, Zhang et al., CVPR 2022): every ``s`` consecutive layers share one
+  set of attention and MLP weights (stored once); each layer keeps its own RMSNorms (as MiniViT keeps LayerNorms
+  unshared) and one per-layer transformation of its output, identity-initialised (``share_transform``: ``linear``, a
+  ``hidden x hidden`` linear layer, or ``dwconv``, a 3x3 depthwise convolution over the patch grid, MiniViT's choice for
+  the MLP). With ``init: teacher``, a group's shared weights are those of the teacher layer its first layer inherits.
+* ``cycle``: a looped transformer (docs/looped.md): a block of ``k = L / s`` distinct layers applied ``s`` times in
+  turn, layer ``j`` using the weights of block layer ``j mod k`` (the CYCLE sharing of Takase & Kiyono, 2021; Universal
+  Transformers, Dehghani et al., ICLR 2019, with ``k = 1``). Attention (with its q / k / v norms) and MLP are shared;
+  the four residual-stream RMSNorms stay per layer, so each pass has its own normalisation scales (``share_transform:
+  none``, nothing else added). With ``init: teacher`` the block is the ``k`` teacher layers an untied ``k``-layer
+  student inherits (``layer_selection``), norms included, so at step 0 the looped student is that ``k``-layer student
+  applied ``s`` times. Weights: ``k`` layers; compute and activations: ``L`` layers.
 
 Quantization (``quant: <format>``, ``onboard_vlm/quant``): the format's linears (the 7 of every encoder layer, and the
 head) in Google's layout (``w8a8 w4a8 w2a8 w8 w4 w2``). ``quant_exec`` selects the implementation:
@@ -31,16 +40,27 @@ head) in Google's layout (``w8a8 w4a8 w2a8 w8 w4 w2``). ``quant_exec`` selects t
 * ``google``: transformers' ``QuantizedLinear`` (the executor of Google's on-device Gemma 4), loaded from a quantized
   export (``load_student`` sets it); the whole student computes in exact fp32 (no autocast, no TF32) and hands its
   tokens over in the dtype it was cast to. This is how every quantized student is evaluated.
-* ``fake``: Brevitas fake quantization for QAT, initialised from a quantized export (``quant_init``: a PTQ export,
-  ``scripts/ptq.py``): the float weights start on the export's integer grid, the activation scales are the export's
-  (fixed), the weight scales are the export's (``quant_weight_scale: fixed``) or ``max |w| / (2^(b-1) - 1)`` of the
-  current weights at every step (``dynamic``). At step 0 the QAT student computes exactly what the export computes.
+* ``fake``: Brevitas fake quantization for QAT (quantization-aware distillation), from one of two starting points
+  (``qat_from``):
+
+  * ``export``: a quantized export (``quant_init``: a PTQ export, ``scripts/ptq.py``): the float weights start on the
+    export's integer grid, the activation scales are the export's (fixed), the weight scales are the export's
+    (``quant_weight_scale: fixed``) or ``max |w| / (2^(b-1) - 1)`` of the current weights at every step (``dynamic``).
+    At step 0 the QAT student computes exactly what the export computes.
+  * ``float``: the floating-point student this config builds (``init: teacher``: the same start as the float run), with
+    Brevitas' QAT quantizers (:func:`onboard_vlm.quant.brevitas_quant.init_qat_from_float`): weight scales per output
+    channel ``max |w| / (2^(b-1) - 1)`` of the current weights at every step, activation scales learned (one per
+    tensor, in the log2 domain). The activation scales are calibrated once before training on ``quant_calib_images``
+    training images, the same images PTQ calibrates on (``onboard_vlm/quant/qat.py``, called by ``run_distill.py``).
+    Nothing of PTQ is used: no export, no GPTQ / MSE scales.
+
   Exports of a QAT student are written in Google's layout again.
 
 Quantized students are unshared (``share_every: 1``) and always keep their tensors in fp32.
 
-``source_layers[j]`` is the teacher layer that student layer ``j`` corresponds to (inherited with ``init:
-teacher``, proportional depth otherwise). ``layer_map: auto`` uses it for the intermediate-layer losses.
+``source_layers[j]`` is the teacher layer whose weights student layer ``j`` inherits (``init: teacher``; proportional
+depth otherwise). ``depth_layers[j]`` is the teacher layer it corresponds to in depth: ``source_layers`` except for a
+looped student (``share_pattern: cycle``), where it is the proportional depth. ``layer_map: auto`` uses ``depth_layers``.
 """
 
 from __future__ import annotations
@@ -108,8 +128,11 @@ class Gemma4ShrinkStudent(Gemma4ViTStudent):
         load_teacher_weights: ``False`` when re-loading an export (weights come from the checkpoint).
         quant: ``none`` or a format of :data:`onboard_vlm.quant.FORMATS` (module docstring).
         quant_exec: ``google`` (a quantized export, evaluation) | ``fake`` (Brevitas, QAT from ``quant_init``).
-        quant_init: QAT only: the quantized export to start from.
-        quant_weight_scale: QAT only: ``fixed`` (the export's) | ``dynamic`` (absmax of the current weights).
+        quant_init: QAT from an export only: the quantized export to start from.
+        quant_weight_scale: QAT from an export only: ``fixed`` (the export's) | ``dynamic`` (absmax of the current weights).
+        qat_from: QAT only: ``export`` (``quant_init``) | ``float`` (this floating-point student; module docstring).
+        quant_calib_images: QAT from ``float``: training images calibrating the activation scales before training.
+        share_every / share_pattern / share_transform: weight sharing (module docstring).
     """
 
     def __init__(
@@ -130,10 +153,13 @@ class Gemma4ShrinkStudent(Gemma4ViTStudent):
         grad_checkpointing: bool = False,
         share_every: int = 1,
         share_transform: str = "linear",
+        share_pattern: str = "consecutive",
         quant: str = "none",
         quant_exec: str = "fake",
         quant_init: str | None = None,
         quant_weight_scale: str = "fixed",
+        qat_from: str = "export",
+        quant_calib_images: int = 512,
         **_: object,
     ):
         nn.Module.__init__(self)
@@ -151,15 +177,26 @@ class Gemma4ShrinkStudent(Gemma4ViTStudent):
             raise ValueError("quantization formats are defined for unshared encoders (share_every: 1)")
         if int(share_every) < 1 or share_transform not in ("linear", "dwconv", "none"):
             raise ValueError(f"share_every >= 1 and share_transform in linear | dwconv | none, got {share_every}, {share_transform!r}")
+        if share_pattern not in ("consecutive", "cycle"):
+            raise ValueError(f"share_pattern must be consecutive or cycle, got {share_pattern!r}")
+        if qat_from not in ("export", "float") or int(quant_calib_images) < 1:
+            raise ValueError(f"qat_from export | float and quant_calib_images >= 1, got {qat_from!r}, {quant_calib_images}")
         tcfg = teacher_vision_config(model_id, revision, tiny)
         T, H, D, hd = tcfg.num_hidden_layers, tcfg.hidden_size, tcfg.num_attention_heads, tcfg.head_dim
         if H != D * hd:
             raise ValueError(f"teacher hidden {H} != heads {D} x head_dim {hd}")
         L = num_hidden_layers or T
         h = hidden_size or H
-        if h % hd or not hd <= h <= H or not 1 <= L <= T:
-            raise ValueError(f"need 1 <= layers <= {T} and width a multiple of {hd} in [{hd}, {H}]; got {L} x {h}")
+        if share_pattern == "cycle" and (int(share_every) < 2 or L % int(share_every)):
+            raise ValueError(f"share_pattern cycle loops a block of L / share_every layers share_every times: share_every >= 2 dividing "
+                             f"the depth, got {L} layers, share_every {share_every}")
+        distinct = L // int(share_every) if share_pattern == "cycle" else L  # a looped student's depth may exceed the teacher's
+        if h % hd or not hd <= h <= H or not 1 <= distinct <= T:
+            raise ValueError(f"need 1 <= layers <= {T} (a looped student: distinct layers) and width a multiple of {hd} in [{hd}, {H}]; "
+                             f"got {L} x {h}")
         heads = h // hd
+        if share_pattern == "cycle" and share_transform != "none":
+            raise ValueError("a looped student (share_pattern cycle) shares whole layers but its norms: share_transform must be none")
         inter = intermediate_size or tcfg.intermediate_size * h // H
         cfg = copy.deepcopy(tcfg)  # the teacher's config: only the sizes below change
         cfg.num_hidden_layers, cfg.hidden_size, cfg.intermediate_size = L, h, inter
@@ -177,6 +214,8 @@ class Gemma4ShrinkStudent(Gemma4ViTStudent):
             self.head: nn.Module = nn.Linear(h, out_dim, bias=False) if h != out_dim else nn.Identity()
         self.share_every = int(share_every)
         self.share_transform = share_transform
+        self.share_pattern = share_pattern
+        self.num_layers = L
         self.transforms = nn.ModuleList()
         if self.share_every > 1:
             self._multiplex(L, h)
@@ -184,7 +223,11 @@ class Gemma4ShrinkStudent(Gemma4ViTStudent):
         if init == "teacher":
             if out_dim != H:
                 raise ValueError(f"init=teacher embeds the kept channels into the teacher's {H}-d token space; got out_dim={out_dim}")
-            self.source_layers = select(T, L, layer_selection)
+            if share_pattern == "cycle":  # the block an untied k-layer student inherits, looped: layer j is block layer j mod k
+                block = select(T, L // self.share_every, layer_selection)
+                self.source_layers = [block[j % len(block)] for j in range(L)]
+            else:
+                self.source_layers = select(T, L, layer_selection)
             self._sel = {"chans": select(H, h, width_selection), "heads": select(D, heads, width_selection),
                          "units": select(tcfg.intermediate_size, inter, width_selection), "head_dim": hd}
             if load_teacher_weights:
@@ -198,26 +241,41 @@ class Gemma4ShrinkStudent(Gemma4ViTStudent):
                     self.head.weight.zero_()
                     self.head.weight[self._sel["chans"], torch.arange(h)] = float(np.sqrt(out_dim / h))
         else:
-            self.source_layers = [int(round((j + 1) * T / L)) - 1 for j in range(L)]  # proportional depth
+            self.source_layers = [max(0, int(round((j + 1) * T / L)) - 1) for j in range(L)]  # proportional depth
+        self.depth_layers = [max(0, int(round((j + 1) * T / L)) - 1) for j in range(L)] if share_pattern == "cycle" else list(self.source_layers)
         self.quant, self.quant_exec = quant, quant_exec
+        self.qat_from = qat_from if quant != "none" and quant_exec == "fake" else None
+        self.quant_calib_images = int(quant_calib_images)
         self._io_dtype: torch.dtype | None = None
         if quant != "none" and quant_exec == "google":  # an export's tensors are loaded next (load_student)
             from onboard_vlm.quant.google import to_executor
 
             to_executor(self, quant)
+        elif quant != "none" and qat_from == "float":
+            from onboard_vlm.quant.brevitas_quant import init_qat_from_float
+
+            if quant_init is not None:
+                raise ValueError("qat_from: float starts from this floating-point student, not from an export: unset student.quant_init")
+            init_qat_from_float(self, quant)  # activation scales: calibrated before training (onboard_vlm/quant/qat.py)
         elif quant != "none":
             from onboard_vlm.quant.brevitas_quant import init_qat
 
             if quant_init is None and load_teacher_weights:
-                raise ValueError("QAT (quant_exec: fake) starts from a quantized export: set student.quant_init (scripts/ptq.py)")
+                raise ValueError("QAT from an export (qat_from: export) needs student.quant_init (scripts/ptq.py); "
+                                 "qat_from: float starts from the floating-point student")
             init_qat(self, quant, quant_init, quant_weight_scale)
         if grad_checkpointing:
             self.encoder.gradient_checkpointing_enable(gradient_checkpointing_kwargs={"use_reentrant": False})
-        share = f", {L // self.share_every + bool(L % self.share_every)} weight sets shared by {self.share_every} layers + {share_transform}" \
-            if self.share_every > 1 else ""
+        if self.share_every > 1 and share_pattern == "cycle":
+            share = f", looped: a block of {L // self.share_every} layers applied {self.share_every} times (norms per layer)"
+        elif self.share_every > 1:
+            share = f", {L // self.share_every + bool(L % self.share_every)} weight sets shared by {self.share_every} layers + {share_transform}"
+        else:
+            share = ""
+        qat = f"Brevitas QAT from {quant_init}" if qat_from == "export" else "Brevitas QAT from the floating-point student"
         log.info("     student gemma4_shrink: %d of %d layers x %d of %d wide (heads %d, MLP %d)%s, init=%s%s%s -> %s", L, T, h, H, heads,
                  inter, share, init, f" (layers {self.source_layers}, width {width_selection})" if init == "teacher" else f" (seed {init_seed})",
-                 f", {quant} ({'Google executor, exact fp32' if quant_exec == 'google' else f'Brevitas QAT from {quant_init}'})" if quant != "none" else "",
+                 f", {quant} ({'Google executor, exact fp32' if quant_exec == 'google' else qat})" if quant != "none" else "",
                  describe_module(self))
 
     def forward(self, *args, **kwargs):  # noqa: D102
@@ -243,7 +301,10 @@ class Gemma4ShrinkStudent(Gemma4ViTStudent):
         return super()._apply(fn, recurse)
 
     def _leader(self, j: int) -> int:
-        """The layer whose attention / MLP weights layer ``j`` uses (itself when nothing is shared)."""
+        """The layer whose attention / MLP weights layer ``j`` uses (itself when nothing is shared): the first of its
+        group of ``share_every`` consecutive layers, or for a looped student (``cycle``) block layer ``j mod k``."""
+        if getattr(self, "share_pattern", "consecutive") == "cycle":
+            return j % (self.num_layers // self.share_every)
         return j - j % self.share_every
 
     def _multiplex(self, n_layers: int, hidden: int) -> None:

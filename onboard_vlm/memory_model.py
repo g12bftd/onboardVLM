@@ -41,6 +41,11 @@ on one unpadded image of ``N`` patches, as transformers' Gemma 4 vision code com
   eager attention writes them), ``per_head`` (one head at a time, then the heads are concatenated) or ``fused`` (one
   operation, no score matrix: flash attention).
 
+Shared weights (``VitSpec.shared``: a looped student, ``share_pattern: cycle``, or weight multiplexing without
+transforms): every layer runs its own operations, as above; the attention and MLP weights it computes with (q / k / v
+norms included) are the tensors of the layer it shares them with, one tensor each, and its four residual-stream norms
+are its own.
+
 Scope: the vision tower (``Gemma4VisionModel``: patch embedder, encoder, pooler) and a student's head; the multimodal
 embedder that projects the tokens into the LM is not counted. Gemma 4 E2B and E4B have the same vision configuration
 (16 x 768, 12 heads of 64, MLP 3072, 10240 position rows, clipped linears), so their towers' numbers are the same.
@@ -56,7 +61,7 @@ a format we can run. Units: bytes.
 
 from __future__ import annotations
 
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from typing import Any, Iterable
 
 BITS = (2, 4, 8, 16)
@@ -230,10 +235,18 @@ class VitSpec:
     out_dim: int = 768  # tokens handed to the LM (a head D -> out_dim when D differs)
     pool: int = 3  # pooling kernel: k x k patches per token
     clip: bool = True  # Gemma 4's clipped linears (float clamps around each encoder linear)
+    # weight sharing (gemma4_shrink share_every > 1 with share_transform none: weight multiplexing without transforms, or a
+    # looped student): layer i computes with the attention / MLP weights of layer shared[i] (stored once); its four
+    # residual-stream RMSNorms are its own. None: every layer has its own weights.
+    shared: tuple[int, ...] | None = None
 
     @property
     def has_head(self) -> bool:
         return self.hidden != self.out_dim
+
+    def weights_of(self, i: int) -> int:
+        """The layer whose attention / MLP weights layer ``i`` computes with."""
+        return i if self.shared is None else self.shared[i]
 
 
 def spec_from_vision_config(cfg: Any, out_dim: int | None = None) -> VitSpec:
@@ -249,10 +262,18 @@ def spec_from_vision_config(cfg: Any, out_dim: int | None = None) -> VitSpec:
 
 def spec_from_student(student: Any) -> VitSpec:
     """The :class:`VitSpec` of a built ``gemma4_shrink`` student (floating point or quantized), read from its modules;
-    checks what the graph assumes (no weight sharing, no standardisation, as many key / value heads as query heads)."""
+    checks what the graph assumes (shared weights without per-layer transforms, no standardisation, as many key /
+    value heads as query heads). Shared attention / MLP weights are read from the modules themselves."""
     cfg = student.config
+    shared = None
     if getattr(student, "share_every", 1) != 1:
-        raise ValueError("the memory model is defined for unshared encoders (share_every: 1)")
+        if getattr(student, "share_transform", "none") != "none":
+            raise ValueError("the memory model has no per-layer transforms of shared layers (share_transform: none)")
+        layers = student.encoder.encoder.layers
+        first = {}
+        shared = tuple(first.setdefault((id(m.self_attn), id(m.mlp)), i) for i, m in enumerate(layers))
+        if any(layers[i].self_attn is not layers[j].self_attn or layers[i].mlp is not layers[j].mlp for i, j in enumerate(shared)):
+            raise ValueError("attention and MLP are shared together in the modelled students")
     pe = student.encoder.patch_embedder
     table = pe.position_embedding_table
     if tuple(table.shape) != (2, table.shape[1], cfg.hidden_size):
@@ -262,6 +283,8 @@ def spec_from_student(student: Any) -> VitSpec:
     spec = spec_from_vision_config(cfg, out_dim)
     if (spec.pos_rows, spec.patch_dim) != (int(table.shape[1]), pe.input_proj.in_features):
         raise ValueError("the student's patch embedder does not match its config")
+    if shared is not None and shared != tuple(range(spec.layers)):
+        spec = replace(spec, shared=shared)
     return spec
 
 
@@ -295,38 +318,40 @@ def teacher_spec(config: dict[str, Any]) -> VitSpec:
 
 
 def _linear(g: Graph, name: str, x: str, rows: int, fin: int, fout: int, bits: int, p: Precision, clip: bool,
-            quant_out: bool = True) -> str:
+            quant_out: bool = True, wname: str | None = None) -> str:
     """One linear of the student and the operations around it; returns the tensor the next operation reads.
     Weights as stored: ``b < 16``: Google's layout (packed integers, fp32 scale per output channel, fp32 input and
     output activation scales, 0 when not quantized); 16: bf16. ``clip`` (a Gemma 4 clipped linear): its float clamps,
-    kept when activations are floating point (4 bf16 bounds)."""
+    kept when activations are floating point (4 bf16 bounds). ``wname``: the module whose weights it computes with
+    (shared weights: another layer's; default ``name``)."""
     f, a = p.float_bits, p.act_bits
-    W = [g.weight(f"{name}.weight", (fout, fin), bits, nbytes=fout * ((fin * bits + 7) // 8))]
+    wn = wname or name
+    W = [g.weight(f"{wn}.weight", (fout, fin), bits, nbytes=fout * ((fin * bits + 7) // 8))]
     s_in = s_out = None
     if bits < 16:
-        W.append(g.weight(f"{name}.weight_scale", (fout, 1), 32, parameter=False))
+        W.append(g.weight(f"{wn}.weight_scale", (fout, 1), 32, parameter=False))
     if bits < 16 or p.quantizes_activations:  # Google's layout stores both activation scales (0 = not quantized)
-        s_in = g.weight(f"{name}.input_activation_scale", (), 32, parameter=False)
-        s_out = g.weight(f"{name}.output_activation_scale", (), 32, parameter=False)
+        s_in = g.weight(f"{wn}.input_activation_scale", (), 32, parameter=False)
+        s_out = g.weight(f"{wn}.output_activation_scale", (), 32, parameter=False)
         W += [s_in, s_out]
     cur = x
     if p.quantizes_activations:
         (cur,) = g.op(f"{name}.quantize_in", "quantize", [x], [(f"{name}.in_q", (rows, fin), a)], [s_in])
     elif clip:
-        bounds = [g.weight(f"{name}.input_min", (), f, parameter=False), g.weight(f"{name}.input_max", (), f, parameter=False)]
+        bounds = [g.weight(f"{wn}.input_min", (), f, parameter=False), g.weight(f"{wn}.input_max", (), f, parameter=False)]
         (cur,) = g.op(f"{name}.clip_in", "clamp", [x], [(f"{name}.in_clipped", (rows, fin), f)], bounds)
     q_out = p.quantizes_activations and quant_out
     (y,) = g.op(name, "linear", [cur], [(f"{name}.out", (rows, fout), a if q_out else f)], W, macs=rows * fin * fout)
     if q_out:
         (y,) = g.op(f"{name}.dequantize_out", "dequantize", [y], [(f"{name}.out_f", (rows, fout), f)], [s_out])
     elif clip and not p.quantizes_activations:
-        bounds = [g.weight(f"{name}.output_min", (), f, parameter=False), g.weight(f"{name}.output_max", (), f, parameter=False)]
+        bounds = [g.weight(f"{wn}.output_min", (), f, parameter=False), g.weight(f"{wn}.output_max", (), f, parameter=False)]
         (y,) = g.op(f"{name}.clip_out", "clamp", [y], [(f"{name}.out_clipped", (rows, fout), f)], bounds)
     return y
 
 
-def _rmsnorm(g: Graph, name: str, x: str, shape: tuple[int, ...], dim: int, scale: bool, f: int) -> str:
-    w = [g.weight(f"{name}.weight", (dim,), f)] if scale else []
+def _rmsnorm(g: Graph, name: str, x: str, shape: tuple[int, ...], dim: int, scale: bool, f: int, wname: str | None = None) -> str:
+    w = [g.weight(f"{wname or name}.weight", (dim,), f)] if scale else []
     return g.op(name, "rmsnorm", [x], [(f"{name}.out", shape, f)], w)[0]
 
 
@@ -365,12 +390,13 @@ def vit_graph(spec: VitSpec, prec: Precision | str, n_patches: int, attention: s
     clip = spec.clip
     for i in range(spec.layers):
         L = f"layers.{i}"
+        S = f"layers.{spec.weights_of(i)}"  # attention (q / k / v norms included) and MLP weights: shared ones once
         residual = h
         n1 = _rmsnorm(g, f"{L}.input_layernorm", h, (N, D), D, True, f)
         heads = {}
         for t in ("q", "k", "v"):  # transformers' order: q (proj, norm, RoPE), then k, then v
-            y = _linear(g, f"{L}.self_attn.{t}_proj", n1, N, D, H * hd, p.weight_bits, p, clip)
-            y = _rmsnorm(g, f"{L}.self_attn.{t}_norm", y, (N, H, hd), hd, t != "v", f)  # v_norm has no scale
+            y = _linear(g, f"{L}.self_attn.{t}_proj", n1, N, D, H * hd, p.weight_bits, p, clip, wname=f"{S}.self_attn.{t}_proj")
+            y = _rmsnorm(g, f"{L}.self_attn.{t}_norm", y, (N, H, hd), hd, t != "v", f, wname=f"{S}.self_attn.{t}_norm")  # v_norm: no scale
             if t != "v":
                 (y,) = g.op(f"{L}.self_attn.{t}_rope", "rope", [y, cos, sin], [(f"{L}.self_attn.{t}_rotated", (N, H, hd), f)])
             heads[t] = y
@@ -388,16 +414,16 @@ def vit_graph(spec: VitSpec, prec: Precision | str, n_patches: int, attention: s
             (c,) = g.op(f"{L}.self_attn.concat_heads", "concat", parts, [(f"{L}.self_attn.context", (N, H * hd), f)])
         else:
             (c,) = g.op(f"{L}.self_attn.attention", "attention", [q, kk, v], [(f"{L}.self_attn.context", (N, H * hd), f)], macs=2 * H * N * N * hd)
-        o = _linear(g, f"{L}.self_attn.o_proj", c, N, H * hd, D, p.weight_bits, p, clip)
+        o = _linear(g, f"{L}.self_attn.o_proj", c, N, H * hd, D, p.weight_bits, p, clip, wname=f"{S}.self_attn.o_proj")
         o = _rmsnorm(g, f"{L}.post_attention_layernorm", o, (N, D), D, True, f)
         (h,) = g.op(f"{L}.attention_residual_add", "add", [residual, o], [(f"{L}.hidden_mid", (N, D), f)])
         residual = h
         n2 = _rmsnorm(g, f"{L}.pre_feedforward_layernorm", h, (N, D), D, True, f)
-        gate = _linear(g, f"{L}.mlp.gate_proj", n2, N, D, F, p.weight_bits, p, clip)
+        gate = _linear(g, f"{L}.mlp.gate_proj", n2, N, D, F, p.weight_bits, p, clip, wname=f"{S}.mlp.gate_proj")
         (act,) = g.op(f"{L}.mlp.gelu", "elementwise", [gate], [(f"{L}.mlp.gelu", (N, F), f)])
-        up = _linear(g, f"{L}.mlp.up_proj", n2, N, D, F, p.weight_bits, p, clip)
+        up = _linear(g, f"{L}.mlp.up_proj", n2, N, D, F, p.weight_bits, p, clip, wname=f"{S}.mlp.up_proj")
         (m,) = g.op(f"{L}.mlp.gate_x_up", "elementwise", [act, up], [(f"{L}.mlp.product", (N, F), f)])
-        d = _linear(g, f"{L}.mlp.down_proj", m, N, F, D, p.weight_bits, p, clip)
+        d = _linear(g, f"{L}.mlp.down_proj", m, N, F, D, p.weight_bits, p, clip, wname=f"{S}.mlp.down_proj")
         d = _rmsnorm(g, f"{L}.post_feedforward_layernorm", d, (N, D), D, True, f)
         (h,) = g.op(f"{L}.mlp_residual_add", "add", [residual, d], [(f"hidden.{i + 1}", (N, D), f)])
     # pooler: average of k x k patches by position (written in the working dtype), then x sqrt(D) in fp32 (transformers

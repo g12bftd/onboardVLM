@@ -75,6 +75,14 @@ the most patches any shape of the input domain has at that budget (`max_patches`
 * **Our formats.** `fp = w16a16`, `w8a8`, `w4a8`, `w2a8` and the weight-only `w8 = w8a16`, `w4`, `w2`.
 * **a2 / a4.** These are arithmetic only. transformers' executor quantizes activations to 8 bits.
 
+**Shared weights** (`VitSpec.shared`). A looped student (`share_pattern: cycle`, `docs/looped.md`) or weight
+multiplexing without transforms computes, in layer `j`, with the attention and MLP weights (q / k / v norms included)
+of another layer, stored once. Every layer still runs all its operations, so the operations, MACs and activations are
+those of the unshared student of the same depth; the weights are counted once, named after the layer that holds them,
+and each layer keeps its four residual-stream norms. With layer-wise weights the peak is the unshared student's; with
+resident weights it is lower by the weights not stored. MiniViT's per-layer transforms are not modelled
+(`spec_from_student` refuses them).
+
 ## Every operation, component by component
 
 Bytes are for one operation. MACs are counted for the matrix products only, as in the sheet.
@@ -287,6 +295,9 @@ of a small quantized student: for 2×256 W2A8 it is 10.0 of 11.1 MiB.
   same count, 4×256 at 2520 patches needs 211,604,400 B beyond its inputs, against the graph's 104,872,320 B (2.02×).
   `scripts/vision_memory.py` measures that implementation.
 * **Hand computation.** The closed forms above, for unfused and fused attention, and the operation counts.
+* **Shared weights.** For looped students (2 x 2, 2 x 3) and multiplexing without transforms: the forward hooks see the
+  shared modules where the graph reads the shared weights; parameters are the model's own; operations, MACs and the
+  layer-wise peak are the unshared student's; the resident peak is lower by exactly the weight bytes not stored.
 
 ## Commands
 

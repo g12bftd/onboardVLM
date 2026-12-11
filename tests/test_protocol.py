@@ -5,6 +5,7 @@ import collections
 import json
 import os
 import random
+import re
 import subprocess
 import sys
 
@@ -236,6 +237,54 @@ def test_literature_objective_runs_end_to_end(tmp_path):
     assert train and all(r.get("train/lm_fm_cos") and r.get("train/vis_mdL_random") for r in train)
     stats = json.load(open(next(tmp_path.glob("students/*/student_stats.json"))))
     assert stats["parameters"] < stats["parameters_with_repeats"]  # shared weights counted once
+
+
+def test_looped_run_in_the_recipe(tmp_path):
+    """A looped run as ``--study loop`` configures it (lit/base with share_every / share_pattern cycle and its own name),
+    offline, next to the untied run of its block (k = 2 layers): both train with activation checkpointing. At step 0
+    the looped student is the untied 2-layer student's step 0, layer j as layer j mod 2 (tensor for tensor). The
+    exports write each shared tensor under every layer's name (safetensors cannot alias); the copies are identical,
+    and loading ties them again. Each layer's norms are its own and are trained separately."""
+    import csv as _csv
+
+    import yaml
+    from conftest import LIT_OFFLINE
+    from safetensors.torch import load_file
+
+    from onboard_vlm.students.io import load_student
+
+    runs = {"loop": ["student.num_hidden_layers=4", "student.share_every=2", "student.share_transform=none", "student.share_pattern=cycle"],
+            "untied": ["student.num_hidden_layers=2"]}
+    for name, ov in runs.items():
+        _run("run_distill.py", *LIT_OFFLINE, "data_module=synthetic", "student.hidden_size=24", *ov, f"experiment_name=lit_{name}", f"output_root={tmp_path}")
+        cfg = yaml.safe_load(open(next(tmp_path.glob(f"hydra/distill/lit_{name}_*/.hydra/config.yaml"))))
+        assert cfg["student"]["grad_checkpointing"] is True and cfg["task"]["optimizer"]["lr"] == 0.001
+        assert [r for r in _csv.DictReader(open(next(tmp_path.glob(f"logs/*/lit_{name}_*/metrics.csv")))) if r.get("train/total")]
+
+    def layer(k):
+        m = re.search(r"\.layers\.(\d+)\.", k)
+        return int(m.group(1)) if m else None
+
+    loop0 = load_file(str(next(tmp_path.glob("trajectories/lit_loop_*/step_00000000")) / "student.safetensors"))
+    untied0 = load_file(str(next(tmp_path.glob("trajectories/lit_untied_*/step_00000000")) / "student.safetensors"))
+    assert {layer(k) for k in loop0} == {None, 0, 1, 2, 3}
+    for k, v in loop0.items():
+        u = k if layer(k) is None else re.sub(r"\.layers\.\d+\.", f".layers.{layer(k) % 2}.", k)
+        assert torch.equal(v, untied0[u]), k
+    final = next(tmp_path.glob("students/lit_loop_*"))
+    sd = load_file(str(final / "student.safetensors"))
+    norm = ("input_layernorm", "post_attention_layernorm", "pre_feedforward_layernorm", "post_feedforward_layernorm")
+    shared = [k for k in sd if layer(k) in (2, 3) and not any(f".{n}." in k for n in norm)]
+    assert shared and all(torch.equal(sd[k], sd[re.sub(r"\.layers\.\d+\.", f".layers.{layer(k) - 2}.", k)]) for k in shared)
+    norms = [k for k in sd if layer(k) in (2, 3) and any(f".{n}." in k for n in norm)]
+    assert len(norms) == 8 and any(not torch.equal(sd[k], sd[re.sub(r"\.layers\.\d+\.", f".layers.{layer(k) - 2}.", k)]) for k in norms)
+    assert any(not torch.equal(sd[k], loop0[k]) for k in shared)  # trained
+    student, _ = load_student(str(final))
+    enc = student.encoder.encoder.layers
+    assert enc[2].self_attn is enc[0].self_attn and enc[3].mlp is enc[1].mlp and enc[2].input_layernorm is not enc[0].input_layernorm
+    loop_stats = json.load(open(final / "student_stats.json"))
+    untied_stats = json.load(open(next(tmp_path.glob("students/lit_untied_*")) / "student_stats.json"))
+    assert loop_stats["parameters"] == untied_stats["parameters"] + 2 * 4 * 24 < loop_stats["parameters_with_repeats"]
 
 
 def test_simplest_recipe_trains_on_whole_images_at_one_budget(tmp_path):

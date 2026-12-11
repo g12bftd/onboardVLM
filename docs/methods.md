@@ -132,6 +132,9 @@ The multiplex study separates the two effects of sharing:
 * same unique weights, more depth: 8 layers unshared vs 16 layers shared in pairs (none / linear / dwconv);
 * same depth, fewer weights: 8 layers unshared vs 8 shared in pairs vs 4 unshared.
 
+Looped students (`share_pattern: cycle`: a block of `k` layers applied `L / k` times, layer `j` with block layer
+`j mod k`'s weights, every layer its own norms, no transform) are the other sharing pattern: [docs/looped.md](looped.md).
+
 ## E2B and E4B: one vision tower, two targets
 
 The four Gemma 4 checkpoints (E2B, E4B, base and `-it`) share the vision tower byte for byte (658 tensors, checked

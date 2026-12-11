@@ -1,12 +1,13 @@
 # Quantization: Google's format, Brevitas PTQ / QAT, and the quantized teacher
 
-Code: `onboard_vlm/quant/` (`formats.py`, `brevitas_quant.py`, `google.py`, `exact.py`, `ptq.py`), `scripts/ptq.py`.
-Checks: `scripts/check_quant_teacher.py`, `scripts/check_study.py --study quant | ptq_select | ptq`, `tests/test_quant.py`.
+Code: `onboard_vlm/quant/` (`formats.py`, `brevitas_quant.py`, `google.py`, `exact.py`, `ptq.py`, `qat.py`), `scripts/ptq.py`.
+Checks: `scripts/check_quant_teacher.py`, `scripts/check_study.py --study quant | ptq_select | ptq | qat`, `tests/test_quant.py`,
+`tests/test_ptq.py`.
 Studies (`scripts/slurm/submit_shrink_study.sh`):
 
 - `quant`: the teacher's precision;
 - `ptq_select`, then `ptq`: post-training quantization of the students, the method chosen on the val split;
-- QAT: implemented (section 7); its study follows from the PTQ results.
+- `qat`: quantization-aware distillation from the floating-point student, the distillation recipe unchanged (section 7).
 
 ## 1. How Google quantizes Gemma 4 E2B / E4B
 
@@ -188,7 +189,66 @@ Each export directory holds:
   - the device it was made on (`device`, `device_name`: calibration statistics and GPTQ / Qronos round per device);
   - versions of Brevitas / transformers / torch.
 
-## 7. QAT from a PTQ export (implemented; study to come)
+## 7. Quantization-aware distillation (QAT)
+
+The student is trained by the distillation recipe of its floating-point run, with its linears fake-quantized in the
+format it will be deployed in, so that it learns the function its export computes. Brevitas' QAT layers
+(`FakeQuantLinear`, a `brevitas.nn.QuantLinear` in fp32 islands inside bf16-mixed training); straight-through rounding.
+Two starting points (`student.qat_from`).
+
+### 7.1 From the floating-point student (`qat_from: float`, `--study qat`)
+
+Independent of PTQ: no export, no GPTQ / MSE scale. The run is the floating-point run of its size, seed and teacher with
+two overrides (`--study qat` writes them; the launcher and `check_study.py` check that nothing else differs):
+
+```
+student.quant=w4a8 student.qat_from=float      # run name: <floating-point run>-w4a8qat
+```
+
+- **Start.** The student is built by its config exactly as the floating-point run's (`init: teacher`: the same
+  teacher layers and channels, the same step 0 before quantization). `init_qat_from_float` then replaces the format's
+  linears (the 7 of every layer and the head, Google's layout, section 2) by Brevitas QAT layers carrying those weights.
+- **Weight scales.** One per output channel, `max |w| / (2^(b-1) - 1)` of the current weights, recomputed at every
+  forward (Brevitas `STATS`, narrow range: Google's `[-(2^(b-1)-1), 2^(b-1)-1]` grid). Nothing to learn: the scale follows
+  the weights, as PTQ's `rtn` would compute it from them.
+- **Activation scales (`a8`).** One per quantized tensor (each linear's input and output; the head's output stays
+  floating point), *learned*: a parameter holding `log2` of the range (`RestrictValueType.LOG_FP`, as in Brevitas' QAT
+  examples), so a step of the optimiser changes a scale by a factor, whatever its magnitude. The straight-through
+  estimator through Brevitas' round and clamp gives them LSQ's gradient (Esser et al., ICLR 2020). They are trained by
+  the run's AdamW and schedule, without weight decay (0-d tensors: `base_task.py` decays matrices only).
+- **Initialisation of the activation scales.** Before step 0, `run_distill.py` calls `onboard_vlm/quant/qat.py`
+  (`prepare_for_training`): the floating-point student, its clip ranges active, runs on `student.quant_calib_images`
+  (512) images of the corpus **training** split, and each scale starts at `pct` (the 99.999th percentile of `|x|` per image,
+  averaged over the images), capped at the clip scale where there is a clip range. These are the very images
+  `scripts/ptq.py` calibrates that run's PTQ exports on: PTQ's calibration manifest (seed 0), drawn from the run's own
+  configuration (its training mixture, `allow_missing_sources` included, split definition and training budgets).
+  Calibration draws its images outside the training data stream and restores the RNG state, so the QAT run sees the
+  floating-point run's batches. Then the int8 grid replaces the float clip ranges (`finalize`, as PTQ): training, every
+  validation and every export compute the deployed function.
+- **Step 0 = PTQ `rtn-pct`.** With the floating-point rest rounded to bf16 as PTQ rounds it, the QAT student computes at
+  step 0 exactly what PTQ's `rtn-pct` (weight-only: `rtn`) model computes; the activation scales agree to 2 ulp (stored as
+  `log2`) (`tests/test_quant.py`). Training starts from PTQ's simplest method and learns from there.
+- **Report.** `logs/onboard_vlm/<run>/qat_calibration.json`: the images (count, seed, budgets, split, mixture,
+  manifest sha256), the scales and how many were capped. `check_study.py --study qat` checks that every QAT run's
+  images are PTQ's (the manifest of the PTQ exports of its size calibrated on as many images) and its recipe the
+  floating-point run's.
+- **Resuming.** A resumed run (`resume_ckpt`, `run_pack.sbatch`) skips the calibration: the trained scales are loaded
+  with the checkpoint (`validate_at_start` must be false, which `run_pack.sbatch` sets).
+- **End to end.** `tests/test_ptq.py` runs `run_distill.py` with the grid's recipe (`+experiment=lit/base`, offline:
+  the tiny teacher on the CPU) and `student.quant=w4a8 student.qat_from=float` on a finalized corpus. It checks that the
+  29 scales are calibrated on PTQ's manifest before step 0, that the run trains, and that the step-0 and final exports
+  are int4 / int8. It then resumes the run from its last checkpoint and checks that the scales are loaded, not
+  recalibrated, and keep learning.
+- **Exports.** Every trajectory export and the best checkpoint are written in Google's layout (`save_student` ->
+  `export_tensors`): integers and fp32 scales for the quantized linears, everything else in bf16, as every quantized
+  export. The export computes exactly what the QAT student computes with its floating-point rest in bf16 (tested; the
+  student trains that rest in fp32 / bf16-mixed, as the floating-point students do). They are evaluated like any run
+  (E1 and the benchmarks through Google's executor, exact fp32). `raw_scores.py`: rows of their format, Q = `QAT`, beside
+  the PTQ rows of the same size.
+- **Formats.** `w8a8 w4a8 w2a8 w8 w4 w2` (`--formats`). Weight-only formats have no activation scale: nothing to
+  calibrate; their float clip ranges stay (section 2).
+
+### 7.2 From a PTQ export (`qat_from: export`)
 
 ```
 student.quant=w4a8 student.quant_init=$ONBOARD_VLM_OUT/students/<run>-w4a8ptq-gptq-pct_s0 student.quant_weight_scale=fixed
@@ -196,13 +256,11 @@ student.quant=w4a8 student.quant_init=$ONBOARD_VLM_OUT/students/<run>-w4a8ptq-gp
 
 - **Start.** The student is built as usual, then takes the export's weights (`init_qat`). At step 0 it computes
   exactly what the export computes (tested).
-- **Training.** Brevitas fake quantization with straight-through rounding, in fp32 islands inside bf16-mixed
-  training.
 - **Scales.** The activation scales stay the export's. The weight scales are `fixed` (the export's) or `dynamic`
   (absmax of the current weights, recomputed every step).
 - **Export.** It goes through the same path (`save_student` -> Google's layout).
-- **When to use it.** QAT is the route when PTQ falls short: W2, and probably W4A8 at small widths. Google's own
-  int4 / int2 releases are QAT.
+
+QAT is the route when PTQ falls short: W2, and probably W4A8 at small widths. Google's own int4 / int2 releases are QAT.
 
 ## 8. The quantized teacher and what Google's W8A8 tower does
 
@@ -268,6 +326,11 @@ python scripts/check_study.py --study ptq_select --sizes 16x768,12x512,8x384,4x2
 # 3. the chosen method per format, every seed, evaluated (one call per format if the methods differ)
 bash scripts/slurm/submit_shrink_study.sh --account <project> --study ptq --sizes 16x768,12x512,8x384,4x256 --formats w8a8 --methods rtn-pct --evals e1,lmms --lmms-tasks six -- allow_missing_sources=true
 python scripts/check_study.py --study ptq --sizes 16x768,12x512,8x384,4x256 --formats w8a8 --methods rtn-pct
+python scripts/raw_scores.py
+
+# 4. QAT from the floating-point student: the distillation recipe of the floating-point runs, seed 0, every format
+bash scripts/slurm/submit_shrink_study.sh --account <project> --study qat --sizes 12x384,16x384,12x512,16x512 --evals e1,lmms --lmms-tasks six -- allow_missing_sources=true
+python scripts/check_study.py --study qat --sizes 12x384,16x384,12x512,16x512 --seeds 0
 python scripts/raw_scores.py
 
 # one run by hand (GPU node)

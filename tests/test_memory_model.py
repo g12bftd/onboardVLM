@@ -2,6 +2,8 @@
 sheet exactly; the ViT graph is the student's forward (same linears and norms in the same order and shapes, same
 multiply-accumulates, same parameters, same weight bytes as the exports) and its peak is hand-checkable."""
 
+import dataclasses
+
 import pytest
 import torch
 from torch import nn
@@ -126,8 +128,50 @@ def test_parameters_and_weight_bytes_are_the_students(width):
 def test_spec_from_student_checks_what_it_models():
     m = _student(2, 48)
     assert spec_from_student(m) == VitSpec(layers=2, hidden=48, heads=2, head_dim=24, mlp=96, pos_rows=10240, out_dim=48)
-    with pytest.raises(ValueError, match="unshared"):
+    with pytest.raises(ValueError, match="per-layer transforms"):  # MiniViT's transforms are not modelled
         spec_from_student(_student(2, 48, share_every=2))
+
+
+SHARED = [dict(layers=4, share_every=2, share_pattern="cycle"), dict(layers=6, share_every=3, share_pattern="cycle"),
+          dict(layers=3, share_every=2, share_pattern="consecutive")]
+
+
+@pytest.mark.parametrize("kw", SHARED, ids=["loop4=2x2", "loop6=2x3", "mux3"])
+def test_shared_weights_are_stored_once(kw):
+    """Shared attention / MLP weights (a looped student, or weight multiplexing without transforms): the spec names the
+    layer each layer computes with; parameters and weight bytes are the student's own (shared tensors once, every
+    layer's norms); operations, MACs and the peak with layer-wise weights are those of the unshared student of the same
+    depth, and with resident weights its peak is lower by exactly the weights it does not store."""
+    from onboard_vlm.quant import FORMATS
+
+    L, D = kw["layers"], 48
+    m = _student(L, D, share_every=kw["share_every"], share_pattern=kw["share_pattern"], share_transform="none")
+    spec = spec_from_student(m)
+    plain = dataclasses.replace(spec, shared=None)  # the unshared student of the same depth (deeper than the tiny teacher: a looped one)
+    if L <= 3:
+        assert plain == spec_from_student(_student(L, D))
+    want = tuple(m._leader(j) for j in range(L))
+    assert spec.shared == want and spec.layers == L
+    distinct = len(set(want))
+    n_clip = 7 * distinct * 4  # the clip bounds live in the shared linears
+    params = sum(p.numel() for p in m.parameters())
+    N = 54
+    for name in ("fp",) + tuple(FORMATS):
+        r, u = student_memory(spec, name, N), student_memory(plain, name, N)
+        assert r["parameters"] == params < u["parameters"]
+        if name == "fp":
+            assert r["weight_bytes"] == 2 * params + 2 * n_clip
+        assert (r["macs"], r["peak_bytes"], r["peak_activation_op"]) == (u["macs"], u["peak_bytes"], u["peak_activation_op"]), name
+        g, gu = vit_graph(spec, name, N), vit_graph(plain, name, N)
+        assert [(o.name, o.kind, o.macs) for o in g.ops] == [(o.name, o.kind, o.macs) for o in gu.ops]
+        rr, ur = student_memory(spec, name, N, weights="resident"), student_memory(plain, name, N, weights="resident")
+        assert ur["peak_bytes"] - rr["peak_bytes"] == u["weight_bytes"] - r["weight_bytes"] > 0, name
+    # the weights the graph's linears compute with are the shared modules', by name: every op of layer j reads layer want[j]'s
+    g = vit_graph(spec, "fp", N)
+    for o in g.ops:
+        if o.name.startswith("layers.") and (".self_attn." in o.name or ".mlp." in o.name) and o.weights:
+            j = int(o.name.split(".")[1])
+            assert all(w.startswith(f"layers.{want[j]}.") for w in o.weights), o
 
 
 def _patches(h: int = 96, w: int = 144):
@@ -137,12 +181,12 @@ def _patches(h: int = 96, w: int = 144):
     return build_teacher_patches([torch.rand(3, h, w, generator=g)])
 
 
-@pytest.mark.parametrize("width", [24, 48])
-def test_graph_is_the_forward(width):
+@pytest.mark.parametrize("width,share", [(24, None), (48, None), (48, "cycle")])
+def test_graph_is_the_forward(width, share):
     """The model's own forward, traced with hooks: every linear and every RMSNorm, in the same order, with the shapes of
     the graph's operations (the graph's names are the module names; tensors are compared by their elements and last
     dimension, since the graph has no views: q_norm reads q_proj's [N, H * hd] output as [N, H, hd])."""
-    m = _student(3, width)
+    m = _student(3, width) if share is None else _student(4, width, share_every=2, share_pattern=share, share_transform="none")
     pv, pos = _patches()
     N = pv.shape[1]
     calls = []
@@ -156,11 +200,22 @@ def test_graph_is_the_forward(width):
             mod.register_forward_hook(hook(short))
     with torch.no_grad():
         m(pixel_values=pv, pixel_position_ids=pos)
-    g = vit_graph(spec_from_student(m), "fp", N)
+    spec = spec_from_student(m)
+    g = vit_graph(spec, "fp", N)
     b = g.buffers
-    want = [(o.name, b[o.inputs[0]].numel, b[o.outputs[0]].numel, b[o.outputs[0]].shape[-1]) for o in g.ops if o.kind in ("linear", "rmsnorm")]
-    assert len(want) == 1 + 3 * 14 + (width != 48)  # input_proj; per layer 7 linears + 7 norms; the head
+
+    def module(name):  # shared weights: the module that runs is the leader's (named_modules lists a shared module once)
+        if spec.shared and name.startswith("layers.") and (".self_attn." in name or ".mlp." in name):
+            i = int(name.split(".")[1])
+            return name.replace(f"layers.{i}.", f"layers.{spec.weights_of(i)}.", 1)
+        return name
+
+    want = [(module(o.name), b[o.inputs[0]].numel, b[o.outputs[0]].numel, b[o.outputs[0]].shape[-1]) for o in g.ops if o.kind in ("linear", "rmsnorm")]
+    assert len(want) == 1 + spec.layers * 14 + (width != 48)  # input_proj; per layer 7 linears + 7 norms; the head
     assert calls == want
+    for o in g.ops:  # the graph's linears and norms read the weights of the module that runs
+        if o.kind in ("linear", "rmsnorm") and o.weights:
+            assert o.weights[0] == f"{module(o.name)}.weight", o
 
 
 @pytest.mark.parametrize("width", [24, 48])

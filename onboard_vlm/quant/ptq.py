@@ -82,23 +82,66 @@ def needs_data(fmt: QuantFormat, method: str, has_head: bool) -> bool:
 
 
 # ---------------------------------------------------------------------------------------------- calibration images
-def _data_yamls(config: str | None) -> tuple[dict[str, Any], dict[str, Any]]:
+def _data_yamls(config: str | dict[str, Any] | None) -> tuple[dict[str, Any], dict[str, Any]]:
+    """The data module definition: a yaml file (default ``config/data_module/general_vision.yaml``) or a run's own
+    (:func:`data_config_of`: ``mixture``, ``train`` entries as written, ``drop_groups``, ``objects_source``), and
+    ``config/defaults.yaml``."""
     import yaml
 
-    dm = yaml.safe_load(open(config or os.path.join(REPO, "config", "data_module", "general_vision.yaml")))
+    if isinstance(config, dict):
+        dm = config
+    else:
+        dm = yaml.safe_load(open(config or os.path.join(REPO, "config", "data_module", "general_vision.yaml")))
     return dm, yaml.safe_load(open(os.path.join(REPO, "config", "defaults.yaml")))
 
 
-def data_definition(config: str | None = None) -> dict[str, Any]:
+def data_config_of(cfg: Any) -> dict[str, Any]:
+    """A run's data module definition from its (composed or saved) configuration ``cfg``, in the form
+    ``config/data_module/*.yaml`` has (training entries as written, their interpolations unresolved), with its
+    mixture weights and objects source resolved: what :func:`calibration_manifest` takes as ``data_config``, so a
+    run's own configuration gives the images a ``data_config`` file with the same mixture gives."""
+    from omegaconf import OmegaConf
+
+    dm = cfg.data_module
+    if dm.get("mixture") is None or dm.get("train") is None:
+        raise ValueError("calibration draws from a training mixture: the run's data module has no mixture / train entries")
+    drop = dm.get("drop_groups")
+    return {"mixture": {k: float(v) for k, v in OmegaConf.to_container(dm.mixture, resolve=True).items()},
+            "train": OmegaConf.to_container(dm.train, resolve=False),
+            "drop_groups": list(OmegaConf.to_container(drop, resolve=True)) if drop is not None else [],
+            "objects_source": str(cfg.get("objects_source", "imagenet1k"))}
+
+
+def data_definition(config: str | dict[str, Any] | None = None) -> dict[str, Any]:
     """What calibration assumes of the runs it serves (``scripts/ptq.py`` checks every run's saved configuration
     against it): the mixture weights, objects source and dropped groups of ``config`` (default
     ``config/data_module/general_vision.yaml``), and the default split definition (``config/defaults.yaml``)."""
     dm, defaults = _data_yamls(config)
-    return {"mixture": {k: float(v) for k, v in dm["mixture"].items()}, "objects_source": defaults.get("objects_source", "imagenet1k"),
+    return {"mixture": {k: float(v) for k, v in dm["mixture"].items()},
+            "objects_source": dm.get("objects_source") or defaults.get("objects_source", "imagenet1k"),
             "drop_groups": list(dm.get("drop_groups") or []), "corpus_split": dict(defaults["corpus_split"])}
 
 
-def left_out_components(config: str | None, corpus_root: str) -> list[dict[str, Any]]:
+def data_of_config(cfg: Any, where: str = "the run") -> dict[str, Any]:
+    """The training data of a run's (composed or saved) configuration ``cfg`` (an OmegaConf ``DictConfig``): mixture
+    weights, objects source, dropped groups and split definition, as :func:`data_definition` gives them, and its
+    ``allow_missing_sources``."""
+    from omegaconf import OmegaConf
+
+    dm = cfg.get("data_module")
+    if dm is None or dm.get("mixture") is None:
+        raise ValueError(f"{where}: not trained on the general-vision corpus mixture (no data_module.mixture): calibration "
+                         "draws the training mixture's images")
+    drop = dm.get("drop_groups")
+    missing = dm.get("allow_missing_sources", cfg.get("allow_missing_sources", False))
+    return {"mixture": {k: float(v) for k, v in OmegaConf.to_container(dm.mixture, resolve=True).items()},
+            "objects_source": cfg.get("objects_source", "imagenet1k"),
+            "drop_groups": list(OmegaConf.to_container(drop, resolve=True)) if drop is not None else [],
+            "corpus_split": OmegaConf.to_container(cfg.corpus_split, resolve=True),
+            "allow_missing_sources": bool(missing)}
+
+
+def left_out_components(config: str | dict[str, Any] | None, corpus_root: str) -> list[dict[str, Any]]:
     """The training components (:func:`training_mixture`) whose data is not under ``corpus_root``: what a run trained
     with ``allow_missing_sources=true`` leaves out (``DistillDataModule._leave_out_missing``, with the same test:
     ``onboard_vlm/data/availability.py``), as ``{name, root, note}``."""
@@ -115,22 +158,27 @@ def left_out_components(config: str | None, corpus_root: str) -> list[dict[str, 
     return out
 
 
-def _components(config: str | None) -> list[dict[str, Any]]:
+def _components(config: str | dict[str, Any] | None) -> list[dict[str, Any]]:
     """The training entries of ``config`` with weight > 0, as ``{name, root (relative to the corpus root), weight}``
     (weights as configured, not normalised)."""
     dm, defaults = _data_yamls(config)
+    where = config if isinstance(config, str) else "the data module"
     if dm.get("drop_groups"):
-        raise ValueError(f"{config}: drop_groups is not supported for calibration (give a mixture without the dropped components)")
-    objects = defaults.get("objects_source", "imagenet1k")
+        raise ValueError(f"{where}: drop_groups is not supported for calibration (give a mixture without the dropped components)")
+    objects = dm.get("objects_source") or defaults.get("objects_source", "imagenet1k")
     comps = []
     for e in dm["train"]:
-        name = str(e["weight"]).removeprefix("${data_module.mixture.").removesuffix("}")
-        root = str(e["root"]).replace("${corpus_root}/", "").replace("${objects_source}", objects)
+        w, r = str(e["weight"]), str(e["root"])
+        if not (w.startswith("${data_module.mixture.") and w.endswith("}") and r.startswith("${corpus_root}/")):
+            raise ValueError(f"{where}: training entry {e}: calibration reads entries of the form root: ${{corpus_root}}/<source>, "
+                             "weight: ${data_module.mixture.<name>}")
+        name = w.removeprefix("${data_module.mixture.").removesuffix("}")
+        root = r.replace("${corpus_root}/", "").replace("${objects_source}", objects)
         comps.append({"name": name, "root": root, "weight": float(dm["mixture"][name])})
     return [c for c in comps if c["weight"] > 0]
 
 
-def training_mixture(config: str | None = None, split_def: dict[str, Any] | None = None, corpus_root: str | None = None,
+def training_mixture(config: str | dict[str, Any] | None = None, split_def: dict[str, Any] | None = None, corpus_root: str | None = None,
                      allow_missing_sources: bool = False) -> tuple[list[dict[str, Any]], dict[str, Any]]:
     """The training components of the general-vision corpus (``config/data_module/general_vision.yaml``) as
     ``{name, root (relative to the corpus root), weight}``, weights normalised, and the split definition: ``split_def``
@@ -165,7 +213,7 @@ def _allocate(n: int, weights: list[float]) -> list[int]:
 
 
 def calibration_manifest(corpus_root: str, n: int = DEFAULT_CALIB_IMAGES, seed: int = 0, budgets: tuple[int, ...] = DEFAULT_BUDGETS,
-                         max_aspect: float = MAX_ASPECT, data_config: str | None = None, split: str = "train",
+                         max_aspect: float = MAX_ASPECT, data_config: str | dict[str, Any] | None = None, split: str = "train",
                          split_def: dict[str, Any] | None = None, allow_missing_sources: bool = False) -> list[dict[str, Any]]:
     """``n`` calibration images of the training split (module docstring): ``{component, root, split, index, sample_id,
     h, w, budget}``, budgets assigned in turn. Deterministic in (corpus, n, seed, budgets, ``data_config``: the data
@@ -201,7 +249,7 @@ def manifest_sha256(manifest: list[dict[str, Any]]) -> str:
 
 
 def calibration_batches(manifest: list[dict[str, Any]], corpus_root: str, device: str | torch.device,
-                        data_config: str | None = None, split_def: dict[str, Any] | None = None) -> list[tuple[torch.Tensor, torch.Tensor]]:
+                        data_config: str | dict[str, Any] | None = None, split_def: dict[str, Any] | None = None) -> list[tuple[torch.Tensor, torch.Tensor]]:
     """The manifest's images as the student receives them: Gemma 4's processor geometry at each image's budget
     (``scripts/check_quant_teacher.py``'s ``processor_view``), one unpadded image per batch, fp32 on ``device``."""
     from onboard_vlm.data.corpus import ImageCorpusDataset
