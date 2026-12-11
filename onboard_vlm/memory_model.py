@@ -23,12 +23,27 @@ on one unpadded image of ``N`` patches, as transformers' Gemma 4 vision code com
   float), one per quantized linear input and output, as a mixed float / integer runtime executes Google's format;
 * not counted, because they compute nothing for one unpadded image or are layout only: views, reshapes, transposes and
   ``contiguous`` copies (a runtime writes the layout the next operation reads), casts to the dtype a tensor already has,
-  the padding masks (all valid), ``* 1.0`` (Gemma 4's attention scaling), PyTorch's fp32 scratch copies inside one
-  operation (RMSNorm, softmax, RoPE computed in fp32 and written in the tensor's dtype), and the pooler's one-hot matrix
-  (``_avg_pool_by_positions`` averages 3 x 3 patches with a dense ``[N, T]`` matrix; a runtime averages directly);
-* attention: ``unfused`` (the default: scores ``[H, N, N]``, softmax, context, every head at once, as the model writes
-  them and as eager attention or SDPA's math kernel compute them), ``per_head`` (one head at a time, then the heads are
-  concatenated) or ``fused`` (one operation, no score matrix: flash attention).
+  the padding handling (``padding_positions``, ``where`` / ``masked_fill`` on padding, ``clamp(min=0)`` of the
+  positions, the strip of padded tokens; transformers builds no attention mask for an unpadded image) and ``* 1.0``
+  (Gemma 4's attention scaling);
+* one operation each, their intermediates not counted (a kernel keeps them in registers and writes the result): the
+  input rescale ``2 * (x - 0.5)``; RMSNorm (computed in fp32, written in the working dtype); the RoPE tables (computed in
+  fp32, written in the working dtype); each RoPE application (``x * cos + rotate_half(x) * sin`` on each axis' half, in
+  the working dtype); the softmax (accumulated in fp32, written in the working dtype: eager PyTorch writes it in fp32
+  and then casts it, H x N x N x 4 bytes more in bf16); the pooler's average (``_avg_pool_by_positions`` multiplies by
+  a dense one-hot ``[N, T]`` matrix in fp32; a runtime averages directly);
+* a tensor lives until its last reader. Eager PyTorch also keeps tensors that Python names still reference: q and k
+  until the attention returns, the probabilities until ``o_proj`` has run, the input norm's output across the
+  attention, the patch embeddings for the whole forward (``inputs_embeds``, read for its dtype);
+  ``tests/test_memory_model.py`` checks that eager PyTorch's peak is the graph's plus exactly what these lists name, to
+  the byte, in fp32 and bf16;
+* attention: ``unfused`` (the default: scores ``[H, N, N]``, softmax, context, every head at once, as transformers'
+  eager attention writes them), ``per_head`` (one head at a time, then the heads are concatenated) or ``fused`` (one
+  operation, no score matrix: flash attention).
+
+Scope: the vision tower (``Gemma4VisionModel``: patch embedder, encoder, pooler) and a student's head; the multimodal
+embedder that projects the tokens into the LM is not counted. Gemma 4 E2B and E4B have the same vision configuration
+(16 x 768, 12 heads of 64, MLP 3072, 10240 position rows, clipped linears), so their towers' numbers are the same.
 
 Precision (``precision``): ``w<b>a<c>`` with ``b, c`` in {2, 4, 8, 16}. Weights of the 7 encoder linears: ``b``-bit in
 Google's layout (packed, fp32 scale per output channel, two fp32 activation scales; the head 8-bit) or bf16 (16).

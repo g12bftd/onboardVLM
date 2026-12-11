@@ -36,6 +36,12 @@ table ("Dory Allocator", 80100 ... 2354) is reproduced as well. The sheet's thir
 
 ## What is modelled
 
+**Scope.** The vision tower only, as transformers' `Gemma4VisionModel` runs it: patch embedder, encoder, pooler (with
+the cast back to the working dtype). Students narrower than 768 add their head D→768. The multimodal embedder that
+projects the vision tokens into the language model is outside the tower and is not counted. Gemma 4 E2B and E4B have
+the same vision configuration: 16 layers × 768, 12 heads of 64, MLP 3072, 10240 position rows, clipped linears and
+`standardize = False`. The teacher row and every student number therefore hold for both.
+
 **Input.** One unpadded image of `N` patches, batch 1. The peak is reported for the worst-case image of a token budget:
 the most patches any shape of the input domain has at that budget (`max_patches`). At 280 tokens that is 2520 patches
 (1344×480 pixels, 280 tokens); at 1120 tokens it is 10080 patches.
@@ -166,17 +172,33 @@ for 4×256 W8A8.
 
 ### Not counted (and why)
 
-* **Identities for one unpadded image.** These are removed by any deployment graph through constant folding:
-  * the padding masks (`padding_positions`, `create_bidirectional_mask` and its addition to the scores, `where` and
-    `masked_fill` on padding, the strip of padded tokens);
-  * `clamp(min=0)` of the (non-negative) position ids;
+* **Identities for one unpadded image.** These compute nothing, and a deployment graph removes them by constant
+  folding:
+  * the padding handling: `padding_positions`, `where` and `masked_fill` on padding, `clamp(min=0)` of the
+    (non-negative) position ids, the strip of padded tokens;
   * `× 1.0`, Gemma 4's attention scaling;
   * casts to the dtype a tensor already has.
+
+  There is no attention mask at all. For an unpadded image, `create_bidirectional_mask` returns `None`, with eager and
+  SDPA alike, so nothing is added to the scores.
 * **Layout operations.** Views, reshapes, transposes, and `contiguous` copies (`transpose(1, 2).contiguous()` after the
   attention). A runtime writes the layout the next operation reads.
-* **fp32 scratch inside one operation.** RMSNorm, softmax and RoPE compute in fp32 and write the tensor's dtype. The
-  pooler's dense one-hot `[N, T]` averaging matrix and its fp32 copy of the hidden states are also scratch: they are
-  one way to compute the average, which reads `[N, D]` and writes `[T, D]`.
+* **Intermediates inside one operation.** A kernel keeps these in registers and writes only the result:
+  * the input rescale `2·(x − 0.5)` is one elementwise operation. Eager runs it in two steps, each with the same
+    working set (one [N, 768] tensor in, one out);
+  * RMSNorm computes in fp32 and writes the working dtype;
+  * the RoPE tables compute in fp32 (angles, cos, sin, the H-H-W-W layout) and are written in the working dtype;
+  * each RoPE application computes `x·cos + rotate_half(x)·sin` on each half (x, then y) in the working dtype. The
+    products, the negated and concatenated halves, and the split and concatenation of the two halves are
+    intermediates;
+  * the softmax accumulates in fp32 and writes the working dtype. Eager PyTorch writes the probabilities as an fp32
+    [H, N, N] tensor and then casts them, which costs H·N²·4 bytes more in bf16;
+  * the pooler's dense one-hot `[N, T]` averaging matrix and its fp32 copy of the hidden states are one way to compute
+    the average, which reads `[N, D]` and writes `[T, D]`.
+* **Tensors that Python keeps alive in eager PyTorch.** Here a tensor lives until its last reader. Eager also keeps
+  q and k until the attention returns, and the probabilities until `o_proj` has run (they are returned with the
+  output). It keeps the input norm's output across the attention, and the patch embeddings for the whole forward
+  (`inputs_embeds`, read only for its dtype).
 
 ## The peak, in closed form
 
@@ -253,10 +275,17 @@ of a small quantized student: for 2×256 W2A8 it is 10.0 of 11.1 MiB.
   product the graph replaces by an average).
 * **Parameters and weight bytes.** These are exactly the model's parameters, exactly `weight_bytes(student, format)`
   (the exports' bytes) in every format, and exactly Google's bf16 and W8A8 vision towers for 16×768.
-* **PyTorch's live tensors.** On fp32 eager (`_LiveTensorMemory`), the measured peak (+ the inputs, created before the
-  measurement) is never below the graph's activation peak and exceeds it by at most 5%. The excess is PyTorch's
-  padding mask and scratch. In bf16, PyTorch's eager attention also keeps the scores in fp32 during the softmax, which this model
-  counts as scratch. `scripts/vision_memory.py` measures that implementation.
+* **PyTorch's live tensors, to the byte.** The test measures the eager forward with `_LiveTensorMemory`, in fp32 and in
+  bf16, on two image sizes. The measured peak is exactly the graph's working set at the same operation, minus the
+  inputs (which exist before the measurement), plus the tensors that "Not counted" names. Nothing else is in it:
+  * at the softmax (from layer 1 on, where the residual is no longer the patch embeddings): the fp32 probabilities
+    (bf16 only, H·N²·4), four [N, D] tensors that Python keeps (q, k, the input norm's output, the patch embeddings)
+    and two bool masks [N];
+  * at the input rescale: x − 0.5 stands where the graph has the pixels, plus a bool mask [N].
+
+  In bf16, eager PyTorch therefore needs about twice the graph's peak, almost all of it the fp32 probabilities. By the
+  same count, 4×256 at 2520 patches needs 211,604,400 B beyond its inputs, against the graph's 104,872,320 B (2.02×).
+  `scripts/vision_memory.py` measures that implementation.
 * **Hand computation.** The closed forms above, for unfused and fused attention, and the operation counts.
 
 ## Commands

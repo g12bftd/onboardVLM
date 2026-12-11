@@ -257,7 +257,7 @@ RAW_ROOT=/data/raw LMDB_ROOT=/data/lmdb CORPUS_ROOT=/data/corpus WORKERS=32 bash
 pytest
 ```
 
-473 tests, CPU-only and offline (tiny random Gemma 4). They cover:
+474 tests, CPU-only and offline (tiny random Gemma 4). They cover:
 
 * geometry parity with `Gemma4ImageProcessor`;
 * teacher/student shape parity for every family;
@@ -290,4 +290,5 @@ pytest
   * the student's own linears and norms, in order and shape;
   * its MACs (PyTorch's FLOP counter);
   * its parameters and weight bytes: the exports' bytes and Google's bf16 and W8A8 towers;
-  * its peak, checked by hand and bounded by PyTorch's live tensors.
+  * its peak, checked by hand, and equal to the byte to eager PyTorch's live tensors (fp32 and bf16) minus the listed
+    tensors eager adds.

@@ -178,23 +178,39 @@ def test_multiply_accumulates_are_the_forward(width):
     assert fc.get_total_flops() == 2 * (r["macs"] + (N // 9) * N * width)
 
 
-def test_tracked_eager_peak_bounds_the_model():
-    """The live tensors of PyTorch's eager forward (fp32; every operation out of place, plus the scratch copies, masks and
-    the pooler's one-hot matrix the graph does not count) never fall below the graph's activation peak in fp32, and
-    exceed it by little: the graph has the tensors that make the peak."""
+@pytest.mark.parametrize("dtype", [torch.float32, torch.bfloat16])
+def test_eager_peak_is_the_graph_plus_listed_tensors(dtype):
+    """The peak of the live tensors of PyTorch's eager forward (transformers' Gemma 4 vision code, out of place) is, to
+    the byte, the graph's working set at the same operation plus what eager writes or keeps that the graph does not
+    count (docs/memory.md, "Not counted"), minus the inputs (the pixels and positions exist before the measurement):
+
+    * at the input rescale: eager computes 2·(x - 0.5) in two steps, x - 0.5 standing where the graph has the pixels;
+      + the padding mask (bool [N]);
+    * at the softmax (layer 1 on: layer 0's residual is also the patch embeddings): + the softmax written in fp32 and
+      then cast (bf16 only: H·N²·4); + 4 [N, D] tensors kept by Python names (q and k by the attention, the input norm's
+      output by the layer, the patch embeddings by ``inputs_embeds`` for its dtype); + 2 bool masks [N].
+
+    Nothing else: the graph has every tensor that makes the peak."""
     from onboard_vlm.utils.profiler import _LiveTensorMemory
 
-    m = _student(3, 48)
+    m = _student(3, 48).to(dtype)
+    spec = spec_from_student(m)
+    f = torch.finfo(dtype).bits // 8
     for hw, op in [((480, 720), "layers.0.self_attn.softmax"), ((192, 288), "patch_embedder.rescale")]:
         pv, pos = _patches(*hw)
-        N = pv.shape[1]
-        r = student_memory(spec_from_student(m), Precision(16, 16, float_bits=32), N)
-        inputs = N * 768 * 4 + N * 2 * 8  # the patches and positions: created before the tracker starts
+        pv = pv.to(dtype)
+        N, D, H = pv.shape[1], spec.hidden, spec.heads
+        r = student_memory(spec, Precision(16, 16, float_bits=8 * f), N)
+        act = {row["op"]: row["activation_bytes"] for row in r["rows"]}
+        positions = N * 2 * 8
+        at_rescale = act["patch_embedder.rescale"] - positions + N
+        at_softmax = act["layers.1.self_attn.softmax"] - positions + (H * N * N * 4 if f < 4 else 0) + 4 * N * D * f + 2 * N
         with torch.inference_mode():
             with _LiveTensorMemory() as t:
                 m(pixel_values=pv, pixel_position_ids=pos)
         assert r["peak_activation_op"] == op
-        assert r["peak_activation_bytes"] <= t.peak + inputs <= 1.05 * r["peak_activation_bytes"] + inputs
+        assert act["layers.1.self_attn.softmax"] == act["layers.0.self_attn.softmax"]
+        assert t.peak == max(at_rescale, at_softmax), (dtype, hw, t.peak, at_rescale, at_softmax)
 
 
 def test_peak_by_hand():
