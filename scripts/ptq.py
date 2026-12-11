@@ -20,7 +20,10 @@ so ``scripts/trajectory_eval.py`` evaluates it like any run (Google's executor, 
 * calibration: ``--calib_images`` (512) images of the corpus *training* split, per training-mixture component in
   proportion to its weight, seeded (``--calib_seed``), at ``--calib_budgets`` (280): the same images for every student.
   The split definition is the runs' own (``corpus_split`` of their saved configurations, which must agree), and their
-  mixture must be ``--data_config``'s (checked: exit 1 otherwise);
+  mixture must be ``--data_config``'s (checked: exit 1 otherwise). Runs trained with ``allow_missing_sources=true``
+  (all or none of one call) trained without the components not on disk: calibration leaves the same ones out
+  (renormalised; recorded in ptq.json), on the corpus they read only (the corpus manifest's digest in their
+  ``students/<run>/provenance.json``: exit 1 otherwise);
 * export check: every export is reloaded as evaluation loads it (Google's executor) and compared with the Brevitas
   model it was written from, on 32 calibration images (exit 1 if they differ);
 * val fidelity: ``--val_images`` (256; 0 = off) images of the corpus *val* split, drawn the same way: E1's fidelity
@@ -110,20 +113,24 @@ def run_data(out: str, run: str) -> dict[str, Any] | None:
         raise ValueError(f"{run}: not trained on the general-vision corpus mixture ({f} has no data_module.mixture): PTQ "
                          "calibrates on the training mixture's images")
     drop = dm.get("drop_groups")
+    missing = dm.get("allow_missing_sources", cfg.get("allow_missing_sources", False))
     return {"mixture": {k: float(v) for k, v in OmegaConf.to_container(dm.mixture, resolve=True).items()},
             "objects_source": cfg.get("objects_source", "imagenet1k"),
             "drop_groups": list(OmegaConf.to_container(drop, resolve=True)) if drop is not None else [],
-            "corpus_split": OmegaConf.to_container(cfg.corpus_split, resolve=True)}
+            "corpus_split": OmegaConf.to_container(cfg.corpus_split, resolve=True),
+            "allow_missing_sources": bool(missing)}
 
 
-def split_of_runs(out: str, runs: list[str], data_config: str | None) -> tuple[dict[str, Any] | None, list[str]]:
-    """The runs' common split definition (``None``: no run has a saved configuration), and the runs without one.
-    Every run's mixture must be the calibration's (``data_config``), and all must share one split: otherwise a
-    calibration image could be in a run's val / test split, or follow another mixture (error)."""
+def split_of_runs(out: str, runs: list[str], data_config: str | None) -> tuple[dict[str, Any] | None, list[str], bool]:
+    """The runs' common split definition (``None``: no run has a saved configuration), the runs without one, and their
+    common ``allow_missing_sources`` (preliminary runs: trained without the components not on disk). Every run's
+    mixture must be the calibration's (``data_config``), and all must share one split and one
+    ``allow_missing_sources``: otherwise a calibration image could be in a run's val / test split, or follow another
+    mixture than a run trained on (error)."""
     from onboard_vlm.quant.ptq import data_definition
 
     want = data_definition(data_config)
-    split, unknown, bad = None, [], []
+    split, missing, unknown, bad = None, None, [], []
     for run in runs:
         d = run_data(out, run)
         if d is None:
@@ -133,12 +140,40 @@ def split_of_runs(out: str, runs: list[str], data_config: str | None) -> tuple[d
         if diff:
             bad.append(f"{run}: {', '.join(f'{k} {d[k]} (calibration: {want[k]})' for k in diff)}")
         if split is None:
-            split = d["corpus_split"]
-        elif d["corpus_split"] != split:
-            bad.append(f"{run}: corpus_split {d['corpus_split']}, another run {split}: quantize them in separate calls")
+            split, missing = d["corpus_split"], d["allow_missing_sources"]
+        else:
+            if d["corpus_split"] != split:
+                bad.append(f"{run}: corpus_split {d['corpus_split']}, another run {split}: quantize them in separate calls")
+            if d["allow_missing_sources"] != missing:
+                bad.append(f"{run}: allow_missing_sources {d['allow_missing_sources']}, another run {missing}: quantize them in separate calls")
     if bad:
         raise ValueError("calibration must follow the runs' training data (--data_config):\n  " + "\n  ".join(bad))
-    return split, unknown
+    return split, unknown, bool(missing)
+
+
+def corpus_of_runs(out: str, runs: list[str], corpus: str) -> list[str]:
+    """Problems (empty: none) with the corpus being the one each trained run of ``runs`` read: its
+    ``students/<run>/provenance.json`` (written when training ended) records the corpus manifest's digest of the kept
+    images, to equal ``<corpus>/corpus_manifest.json``'s. For runs trained with ``allow_missing_sources``: the same
+    corpus has the same components on disk, so the ones left out now are the ones their training left out."""
+    try:
+        now = json.load(open(os.path.join(corpus, "corpus_manifest.json")))["kept_sha1_digest"]
+    except (OSError, ValueError, KeyError) as e:
+        return [f"{corpus}/corpus_manifest.json: no kept_sha1_digest ({e})"]
+    bad = []
+    for run in runs:
+        d = os.path.join(out, "students", run)
+        if not os.path.isfile(os.path.join(d, "student.safetensors")):
+            continue  # not trained: refused or skipped later
+        try:
+            then = json.load(open(os.path.join(d, "provenance.json")))["data"]["corpus"]["kept_sha1_digest"]
+        except (OSError, ValueError, KeyError, TypeError):
+            bad.append(f"{run}: {d}/provenance.json records no corpus digest: which components its training left out cannot be checked")
+            continue
+        if then != now:
+            bad.append(f"{run}: trained on corpus {str(then)[:12]}, the corpus is now {now[:12]}: the components on disk may not be "
+                       "the ones its training read")
+    return bad
 
 
 class ValCheck:
@@ -297,7 +332,8 @@ def main() -> None:
     import torch
 
     from onboard_vlm.quant import get_format
-    from onboard_vlm.quant.ptq import WEIGHT_PART, calibration_batches, calibration_manifest, manifest_sha256, methods_for, training_mixture
+    from onboard_vlm.quant.ptq import (WEIGHT_PART, calibration_batches, calibration_manifest, left_out_components, manifest_sha256, methods_for,
+                                       training_mixture)
     from onboard_vlm.utils.paths import project_env
 
     env = dict(os.environ) if a.root and a.corpus_root else project_env()
@@ -332,9 +368,18 @@ def main() -> None:
         runs += [h for h in hit if h not in runs]
     data_config = os.path.abspath(a.data_config) if a.data_config else None
     try:
-        split_def, unknown = split_of_runs(out, runs, data_config)
+        split_def, unknown, missing = split_of_runs(out, runs, data_config)
     except ValueError as e:
         sys.exit(f"[ptq] {e}")
+    if missing:
+        bad_corpus = corpus_of_runs(out, runs, corpus)
+        if bad_corpus:
+            sys.exit("[ptq] the runs were trained with allow_missing_sources=true: calibration follows the mixture they trained "
+                     "on, which needs the corpus they read:\n  " + "\n  ".join(bad_corpus))
+        gone = left_out_components(data_config, corpus)
+        print("[ptq] the runs were trained with allow_missing_sources=true: calibration follows their mixture" +
+              (f", without {', '.join(c['name'] for c in gone)} (not on disk; renormalised over the rest)" if gone else " (every component on disk)"),
+              flush=True)
     if unknown and a.val_images:
         sys.exit(f"[ptq] no saved configuration ({run_config_path(out, unknown[0])}) for {unknown}: the val fidelity needs the "
                  "runs' teacher and calibration their training split; --val_images 0 skips the first, not the second")
@@ -342,19 +387,24 @@ def main() -> None:
         print("[ptq] note: no run has a saved configuration; the split definition is config/defaults.yaml's", flush=True)
     elif unknown:
         sys.exit(f"[ptq] no saved configuration for {unknown}: their training split cannot be checked; quantize them separately")
-    manifest = calibration_manifest(corpus, a.calib_images, a.calib_seed, budgets, data_config=data_config, split_def=split_def)
-    _, split_used = training_mixture(data_config, split_def)
+    manifest = calibration_manifest(corpus, a.calib_images, a.calib_seed, budgets, data_config=data_config, split_def=split_def,
+                                    allow_missing_sources=missing)
+    comps, split_used = training_mixture(data_config, split_def, corpus, missing)
     calib = {"images": len(manifest), "seed": a.calib_seed, "budgets": list(budgets), "split": "train", "corpus_root": os.path.abspath(corpus),
              "data_config": data_config or "config/data_module/general_vision.yaml", "split_definition": split_used,
              "split_definition_source": "the runs' saved configurations" if split_def is not None else "config/defaults.yaml",
+             "mixture": {c["name"]: c["weight"] for c in comps}, "allow_missing_sources": missing,
+             "left_out": left_out_components(data_config, corpus) if missing else [],
              "manifest_sha256": manifest_sha256(manifest), "manifest": manifest}
     print(f"[ptq] calibration: {len(manifest)} training images ({calib['manifest_sha256'][:12]}), budgets {list(budgets)}, on {device}; "
           f"{len(runs)} run(s) x {', '.join(f'{f} {m}' for f, m in plan)}", flush=True)
     batches = calibration_batches(manifest, corpus, device, data_config=data_config, split_def=split_def)
     val = None
     if a.val_images:
-        vman = calibration_manifest(corpus, a.val_images, a.calib_seed, budgets, data_config=data_config, split="val", split_def=split_def)
+        vman = calibration_manifest(corpus, a.val_images, a.calib_seed, budgets, data_config=data_config, split="val", split_def=split_def,
+                                    allow_missing_sources=missing)
         vinfo = {"images": len(vman), "split": "val", "seed": a.calib_seed, "budgets": list(budgets), "split_definition": split_used,
+                 "mixture": calib["mixture"], "allow_missing_sources": missing,
                  "manifest_sha256": manifest_sha256(vman), "manifest": vman}
         val = ValCheck(vman, vinfo, corpus, device, data_config, split_def)
         print(f"[ptq] val fidelity: {len(vman)} val images ({vinfo['manifest_sha256'][:12]})", flush=True)

@@ -142,6 +142,13 @@ Read off the checkpoints at the pinned revisions (`onboard_vlm/quant/google.py`,
   - the split is the runs' own: `corpus_split` from their saved configurations (all runs of one call must agree), and
     their mixture must be the one followed (`--data_config`). `scripts/ptq.py` refuses anything else, so no
     calibration image is in a run's val or test split;
+  - runs trained with `allow_missing_sources=true` (preliminary runs on a partly built corpus) trained on the mixture
+    without the components not on disk, renormalised over the rest. Calibration and selection images follow that same
+    mixture, with the same on-disk test (`onboard_vlm/data/availability.py`). This holds only on the corpus those runs
+    read: the corpus manifest's digest of the kept images must equal the one in each run's
+    `students/<run>/provenance.json`, so the components missing now are the ones missing in training. All runs of one
+    call must agree on `allow_missing_sources`. `ptq.json` records `allow_missing_sources`, the components left out
+    and the mixture used;
   - the manifest (component, shard index, sample id, size, budget) and its sha256 are in every `ptq.json`.
 
   A calibration set that matches the training distribution is the standard (GPTQ, Brevitas' examples). It matters

@@ -20,7 +20,10 @@ and report; never benchmark images), drawn per training-mixture component in pro
 student's input domain (aspect ratio <= 4), at the deployment token budget(s) (default 280, the budget the students are
 trained and evaluated at). One image per forward pass: no padding enters the statistics. The split is the runs' own:
 ``scripts/ptq.py`` takes ``corpus_split`` from their saved configurations and checks that their mixture is the one
-followed (:func:`data_definition`), so no calibration image is in a run's val or test split.
+followed (:func:`data_definition`), so no calibration image is in a run's val or test split. Runs trained with
+``allow_missing_sources=true`` (preliminary runs on a partly built corpus) trained on the mixture without the components
+not on disk, renormalised: calibration follows that mixture (:func:`training_mixture`); ``scripts/ptq.py`` checks that
+the corpus is the one they trained on, so the components missing now are the ones missing then.
 """
 
 from __future__ import annotations
@@ -95,10 +98,26 @@ def data_definition(config: str | None = None) -> dict[str, Any]:
             "drop_groups": list(dm.get("drop_groups") or []), "corpus_split": dict(defaults["corpus_split"])}
 
 
-def training_mixture(config: str | None = None, split_def: dict[str, Any] | None = None) -> tuple[list[dict[str, Any]], dict[str, Any]]:
-    """The training components of the general-vision corpus (``config/data_module/general_vision.yaml``) as
-    ``{name, root (relative to the corpus root), weight}``, and the split definition: ``split_def`` (the runs'
-    ``corpus_split``), default ``config/defaults.yaml``'s."""
+def left_out_components(config: str | None, corpus_root: str) -> list[dict[str, Any]]:
+    """The training components (:func:`training_mixture`) whose data is not under ``corpus_root``: what a run trained
+    with ``allow_missing_sources=true`` leaves out (``DistillDataModule._leave_out_missing``, with the same test:
+    ``onboard_vlm/data/availability.py``), as ``{name, root, note}``."""
+    from onboard_vlm.data.availability import available
+
+    out = []
+    for c in _components(config):
+        entry = {"name": "image_corpus", "root": os.path.join(corpus_root, c["root"])}
+        kept, note = available(entry)
+        if kept is None:
+            out.append({"name": c["name"], "root": c["root"], "note": note})
+        elif kept != entry:  # a root list partly on disk: the run read only part of a component
+            raise ValueError(f"{c['root']}: partly on disk ({note}); calibration follows whole components only")
+    return out
+
+
+def _components(config: str | None) -> list[dict[str, Any]]:
+    """The training entries of ``config`` with weight > 0, as ``{name, root (relative to the corpus root), weight}``
+    (weights as configured, not normalised)."""
     dm, defaults = _data_yamls(config)
     if dm.get("drop_groups"):
         raise ValueError(f"{config}: drop_groups is not supported for calibration (give a mixture without the dropped components)")
@@ -108,7 +127,25 @@ def training_mixture(config: str | None = None, split_def: dict[str, Any] | None
         name = str(e["weight"]).removeprefix("${data_module.mixture.").removesuffix("}")
         root = str(e["root"]).replace("${corpus_root}/", "").replace("${objects_source}", objects)
         comps.append({"name": name, "root": root, "weight": float(dm["mixture"][name])})
-    comps = [c for c in comps if c["weight"] > 0]
+    return [c for c in comps if c["weight"] > 0]
+
+
+def training_mixture(config: str | None = None, split_def: dict[str, Any] | None = None, corpus_root: str | None = None,
+                     allow_missing_sources: bool = False) -> tuple[list[dict[str, Any]], dict[str, Any]]:
+    """The training components of the general-vision corpus (``config/data_module/general_vision.yaml``) as
+    ``{name, root (relative to the corpus root), weight}``, weights normalised, and the split definition: ``split_def``
+    (the runs' ``corpus_split``), default ``config/defaults.yaml``'s. ``allow_missing_sources`` (the runs' setting:
+    preliminary runs on a partly built corpus): the mixture they trained on, without the components not under
+    ``corpus_root`` (:func:`left_out_components`), renormalised over the rest, as their data module did."""
+    _, defaults = _data_yamls(config)
+    comps = _components(config)
+    if allow_missing_sources:
+        if corpus_root is None:
+            raise ValueError("allow_missing_sources: the corpus root is needed to tell which components are on disk")
+        gone = {c["name"] for c in left_out_components(config, corpus_root)}
+        comps = [c for c in comps if c["name"] not in gone]
+        if not comps:
+            raise FileNotFoundError(f"allow_missing_sources: none of the training components is under {corpus_root}")
     total = sum(c["weight"] for c in comps)
     for c in comps:
         c["weight"] /= total
@@ -129,17 +166,18 @@ def _allocate(n: int, weights: list[float]) -> list[int]:
 
 def calibration_manifest(corpus_root: str, n: int = DEFAULT_CALIB_IMAGES, seed: int = 0, budgets: tuple[int, ...] = DEFAULT_BUDGETS,
                          max_aspect: float = MAX_ASPECT, data_config: str | None = None, split: str = "train",
-                         split_def: dict[str, Any] | None = None) -> list[dict[str, Any]]:
+                         split_def: dict[str, Any] | None = None, allow_missing_sources: bool = False) -> list[dict[str, Any]]:
     """``n`` calibration images of the training split (module docstring): ``{component, root, split, index, sample_id,
     h, w, budget}``, budgets assigned in turn. Deterministic in (corpus, n, seed, budgets, ``data_config``: the data
     module whose training mixture is followed, default ``config/data_module/general_vision.yaml``, ``split_def``: the
-    runs' ``corpus_split``, default ``config/defaults.yaml``'s). ``split="val"`` draws the same way from the
-    validation split (:func:`val_fidelity`: choosing a PTQ method on held-out images)."""
+    runs' ``corpus_split``, default ``config/defaults.yaml``'s, ``allow_missing_sources``: the runs' setting,
+    :func:`training_mixture`). ``split="val"`` draws the same way from the validation split (:func:`val_fidelity`:
+    choosing a PTQ method on held-out images)."""
     if split not in ("train", "val"):
         raise ValueError(f"calibration / selection images come from the train or val split, never {split!r}")
     from onboard_vlm.data.corpus import ImageCorpusDataset
 
-    comps, split_def = training_mixture(data_config, split_def)
+    comps, split_def = training_mixture(data_config, split_def, corpus_root, allow_missing_sources)
     rng = np.random.default_rng(seed)
     out: list[dict[str, Any]] = []
     for c, k in zip(comps, _allocate(n, [c["weight"] for c in comps])):

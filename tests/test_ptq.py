@@ -17,8 +17,8 @@ from conftest import set_clip_ranges
 from safetensors.torch import load_file
 
 from onboard_vlm.data.corpus import ImageCorpusDataset
-from onboard_vlm.quant.ptq import (calibration_batches, calibration_manifest, data_definition, manifest_sha256, quantize_student,
-                                   training_mixture)
+from onboard_vlm.quant.ptq import (calibration_batches, calibration_manifest, data_definition, left_out_components, manifest_sha256,
+                                   quantize_student, training_mixture)
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 SPLIT = {"val_fraction": 0.3, "test_fraction": 0.2, "split_seed": 0}
@@ -30,6 +30,10 @@ train:
   - {name: image_corpus, root: "${corpus_root}/a", group: g, weight: "${data_module.mixture.a}"}
   - {name: image_corpus, root: "${corpus_root}/b", group: g, weight: "${data_module.mixture.b}"}
 """
+# the mixture with a third component not on disk: what a preliminary run (allow_missing_sources=true) leaves out
+MIX_Z = {"a": 0.6, "b": 0.2, "z": 0.2}
+DATA_YAML_Z = DATA_YAML.replace("mixture: {a: 0.75, b: 0.25}", "mixture: {a: 0.6, b: 0.2, z: 0.2}") + \
+    """  - {name: image_corpus, root: "${corpus_root}/z", group: g, weight: "${data_module.mixture.z}"}\n"""
 PREFIX = "lit_e2b_it_full280_mse_mx0.0_lr0.001_"
 RUN = PREFIX + "L2_D24_x1-none_s0"
 FORMATS, METHODS = "w8a8,w4", "rtn-clip,gptq-pct"
@@ -89,13 +93,38 @@ def test_calibration_and_selection_images(corpus):
         calibration_batches(bad, str(c), "cpu", data_config=str(dc), split_def=SPLIT)
 
 
+
+def test_calibration_follows_a_preliminary_runs_mixture(corpus, tmp_path):
+    """allow_missing_sources (preliminary runs): the mixture the runs trained on, without the component not on disk and
+    renormalised, as their data module did (DistillDataModule._leave_out_missing): here the a / b mixture, so the very
+    same images. Without it, a component not on disk is an error, as in training."""
+    c, _ = corpus
+    dz = tmp_path / "data_z.yaml"
+    dz.write_text(DATA_YAML_Z)
+    gone = left_out_components(str(dz), str(c))
+    assert [(x["name"], x["root"]) for x in gone] == [("z", "z")] and "no corpus shards" in gone[0]["note"]
+    comps, _ = training_mixture(str(dz), SPLIT, str(c), allow_missing_sources=True)
+    assert [x["name"] for x in comps] == ["a", "b"] and [x["weight"] for x in comps] == pytest.approx([0.75, 0.25])
+    comps, _ = training_mixture(str(dz), SPLIT)
+    assert [(x["name"], round(x["weight"], 6)) for x in comps] == [("a", 0.6), ("b", 0.2), ("z", 0.2)]
+    _, dc = corpus
+    for split, n in (("train", 8), ("val", 4)):
+        assert (calibration_manifest(str(c), n, seed=0, data_config=str(dz), split=split, split_def=SPLIT, allow_missing_sources=True)
+                == calibration_manifest(str(c), n, seed=0, data_config=str(dc), split=split, split_def=SPLIT))
+    with pytest.raises(FileNotFoundError, match="no shard_"):
+        calibration_manifest(str(c), 8, seed=0, data_config=str(dz), split_def=SPLIT)
+    with pytest.raises(ValueError, match="corpus root"):
+        training_mixture(str(dz), SPLIT, None, allow_missing_sources=True)
+
+
 # ---------------------------------------------------------------------------------------------- scripts/ptq.py
-def _hydra(out, run, split=SPLIT, mixture=MIX):
+def _hydra(out, run, split=SPLIT, mixture=MIX, allow_missing=False):
     h = out / "hydra" / "distill" / run / ".hydra"
     h.mkdir(parents=True, exist_ok=True)
-    yaml.safe_dump({"seed": 0, "corpus_split": split, "objects_source": "imagenet1k", "student": dict(STUDENT),
+    yaml.safe_dump({"seed": 0, "corpus_split": split, "objects_source": "imagenet1k", "student": dict(STUDENT), "allow_missing_sources": allow_missing,
                     "teacher": {"name": "gemma4", "key": "tiny_it", "tiny": TINY, "dtype": "float32"},
-                    "data_module": {"mixture": mixture, "drop_groups": []}}, open(h / "config.yaml", "w"))
+                    "data_module": {"mixture": mixture, "drop_groups": [], "allow_missing_sources": "${allow_missing_sources}"}},
+                   open(h / "config.yaml", "w"))
 
 
 def _source_run(out, run):
@@ -269,6 +298,43 @@ def test_ptq_script_follows_the_runs_data(corpus, tmp_path):
     for bad in (["--plan", "w8a8:gptq"], ["--formats", "w8a8"], ["--plan", "w3:rtn"]):
         r = _ptq(out, c, dc, "--runs", RUN, *bad)
         assert r.returncode == 2, bad
+
+
+
+def test_ptq_script_preliminary_runs(corpus, tmp_path):
+    """Runs trained with allow_missing_sources=true: calibration and val images follow the mixture they trained on (the
+    component not on disk left out, recorded in ptq.json), only on the corpus they read (provenance digest); runs that
+    disagree on allow_missing_sources are refused."""
+    c, _ = corpus
+    dz = tmp_path / "data_z.yaml"
+    dz.write_text(DATA_YAML_Z)
+    out = tmp_path / "out"
+    _source_run(out, RUN)
+    _hydra(out, RUN, mixture=MIX_Z, allow_missing=True)
+    digest = json.load(open(c / "corpus_manifest.json"))["kept_sha1_digest"]
+    prov = out / "students" / RUN / "provenance.json"
+    prov.write_text(json.dumps({"data": {"corpus": {"root": str(c), "kept_sha1_digest": digest}}}))
+    r = _ptq(out, c, dz, "--runs", RUN, "--plan", "w8a8:rtn-clip")
+    assert r.returncode == 0, r.stdout[-3000:] + r.stderr[-5000:]
+    assert "without z (not on disk; renormalised over the rest)" in r.stdout
+    info = json.load(open(out / "students" / RUN.replace("_s0", "-w8a8ptq-rtn-clip-c6_s0") / "ptq.json"))
+    cal, val = info["calibration"], info["val"]
+    assert cal["allow_missing_sources"] is True and [x["name"] for x in cal["left_out"]] == ["z"]
+    assert cal["mixture"] == val["mixture"] == pytest.approx({"a": 0.75, "b": 0.25}) and val["allow_missing_sources"] is True
+    assert {e["component"] for e in cal["manifest"]} <= {"a", "b"} and {e["component"] for e in val["manifest"]} <= {"a", "b"}
+    # the corpus is not the one the run read (or that cannot be told): refused
+    prov.write_text(json.dumps({"data": {"corpus": {"root": str(c), "kept_sha1_digest": "0" * 64}}}))
+    r = _ptq(out, c, dz, "--runs", RUN, "--plan", "w8a8:rtn-pct")
+    assert r.returncode == 1 and "the corpus is now" in r.stderr
+    prov.unlink()
+    r = _ptq(out, c, dz, "--runs", RUN, "--plan", "w8a8:rtn-pct")
+    assert r.returncode == 1 and "records no corpus digest" in r.stderr
+    # runs trained with and without allow_missing_sources: separate calls
+    other = RUN.replace("_s0", "_s1")
+    (out / "trajectories" / other).mkdir(parents=True)
+    _hydra(out, other, mixture=MIX_Z)
+    r = _ptq(out, c, dz, "--runs", PREFIX + "*", "--plan", "w8a8:rtn-pct")
+    assert r.returncode == 1 and "allow_missing_sources" in r.stderr and "separate calls" in r.stderr
 
 
 def _check(out, study, *extra):

@@ -257,7 +257,7 @@ RAW_ROOT=/data/raw LMDB_ROOT=/data/lmdb CORPUS_ROOT=/data/corpus WORKERS=32 bash
 pytest
 ```
 
-474 tests, CPU-only and offline (tiny random Gemma 4). They cover:
+476 tests, CPU-only and offline (tiny random Gemma 4). They cover:
 
 * geometry parity with `Gemma4ImageProcessor`;
 * teacher/student shape parity for every family;
@@ -283,7 +283,8 @@ pytest
     format, weight scale and activation calibration;
   * PTQ exports (RTN, MSE, GPTQ, Qronos) reloaded exactly, QAT starting from them, the W8A8 teacher equal to
     transformers' own load of Google's tower;
-  * calibration and selection images drawn from the runs' own train / val splits;
+  * calibration and selection images drawn from the runs' own train / val splits, and from the mixture they trained
+    on (preliminary runs: without the components not on disk, on the corpus they read);
 * bf16 casts keeping RoPE frequency tables in fp32, as transformers loads them;
 * the per-operation memory model (`docs/memory.md`):
   * the DroNet memory sheet reproduced exactly;
