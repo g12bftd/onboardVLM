@@ -66,6 +66,8 @@ pip install -e ".[data,dev]" && pip install ego4d awscli
 srun --account=<project> --partition=normal --time=00:30:00 bash -c 'python -c "import torch; print(torch.cuda.is_available(), torch.cuda.get_device_name(0))" && python -m pytest -q'
 ```
 
+The tests that need a GPU (PTQ on the GPU, as its jobs run it) run only there; elsewhere they are skipped.
+
 An environment created before quantization was added lacks Brevitas (PTQ and QAT, `docs/quantization.md`). Add the
 pinned version to `onboardvlm` (`scripts/setup_envs.sh` below does it too, and checks it); `onboardvlm-lmms` only
 evaluates exported students, which never import it:

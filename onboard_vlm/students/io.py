@@ -72,6 +72,9 @@ def save_student(directory: str, student: nn.Module, config: dict[str, Any]) -> 
 
 
 def load_student(directory: str, map_location: str | torch.device = "cpu", **overrides: Any) -> tuple[nn.Module, dict[str, Any]]:
+    """The student exported to ``directory`` (:func:`save_student`) and its config, on ``map_location``: every parameter
+    and buffer, the non-persistent ones its build computes (RoPE tables) included. ``load_state_dict`` copies into the
+    built module's tensors without moving them, so the module is moved first."""
     with open(os.path.join(directory, "student_config.json")) as f:
         config = json.load(f)
     config = {**config, **overrides}
@@ -83,7 +86,7 @@ def load_student(directory: str, map_location: str | torch.device = "cpu", **ove
         config["load_teacher_weights"] = False
         if config.get("quant", "none") != "none":
             config["quant_exec"] = "google"  # every quantized export runs in Google's executor
-    student = build_student(config)
+    student = build_student(config).to(map_location)
     student.load_state_dict(load_file(os.path.join(directory, "student.safetensors"), device=str(map_location)), strict=True)
     if config.get("quant", "none") != "none":
         from onboard_vlm.quant.google import check_executor

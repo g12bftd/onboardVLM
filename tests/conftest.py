@@ -51,6 +51,12 @@ def write_video(path: str, num_frames: int = 30, fps: int = 10, size: tuple[int,
             c.mux(p)
 
 
+# The devices a test runs on: the CPU everywhere, the GPU where there is one (skipped elsewhere; on Daint:
+# docs/setup_cscs.md runs the suite on a GPU node). PTQ runs on the GPU, where a model left on the CPU fails.
+CUDA = pytest.mark.skipif(not torch.cuda.is_available(), reason="needs a GPU")
+DEVICES = ["cpu", pytest.param("cuda", marks=CUDA)]
+
+
 # ---------------------------------------------------------------------------------------------- quantization
 # A tiny teacher-initialised gemma4_shrink student: 2 of the tiny teacher's 3 layers, 24 of its 48 channels, a 24 -> 48 head.
 QUANT_STUDENT = {"name": "gemma4_shrink", "num_hidden_layers": 2, "hidden_size": 24, "tiny": {}, "init": "teacher", "out_dim": 48}

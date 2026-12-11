@@ -11,7 +11,7 @@ import sys
 import pytest
 import torch
 from conftest import QUANT_STUDENT as STUDENT
-from conftest import patches, set_clip_ranges
+from conftest import DEVICES, patches, set_clip_ranges
 from safetensors.torch import load_file, save_file
 
 from onboard_vlm.quant import FORMATS, get_format, weight_bytes
@@ -19,7 +19,7 @@ from onboard_vlm.quant import brevitas_quant as bq
 from onboard_vlm.quant.exact import exact_fp32, run_in_exact_fp32
 from onboard_vlm.quant.formats import clipped_linears, int_range, logical_parameters, pack_weight, unpack_weight
 from onboard_vlm.quant.google import CLIP_BUFFERS, check_executor, load_google_vision_tower, restore_mismatched, to_executor
-from onboard_vlm.quant.ptq import methods_for, needs_data, parse_method, quantize_student, round_float_rest, verify_export
+from onboard_vlm.quant.ptq import methods_for, needs_data, parse_method, quantize_student, round_float_rest, student_tokens, verify_export
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 
@@ -269,6 +269,28 @@ def test_ptq_export_is_the_quantized_model(ptq_exports, float_student, fmt, meth
             yb = b(pixel_values=pv.bfloat16(), pixel_position_ids=pos).tokens
         y16 = r(pixel_values=pv.bfloat16().float(), pixel_position_ids=pos).tokens
     assert yb.dtype == torch.bfloat16 and torch.equal(yb, y16.bfloat16()) and torch.isfinite(y).all()
+
+
+@pytest.mark.parametrize("device", DEVICES)
+def test_load_student_puts_the_student_on_map_location(ptq_exports, float_student, tmp_path, device):
+    """``load_student(d, map_location=device)``: the student on ``device`` (every parameter and buffer, the RoPE tables
+    its build computes included), floating point and every quantized export, computing there what it computes on the
+    CPU. (``load_state_dict`` alone copies into the module built on the CPU: PTQ's export check then ran the export on
+    the CPU with the images on the GPU.)"""
+    from onboard_vlm.students.io import load_student, save_student
+
+    exports, _, batches = ptq_exports
+    save_student(str(tmp_path / "float"), float_student, STUDENT)
+    for d in [str(tmp_path / "float"), *(d for _, d, _ in exports.values())]:
+        cpu, _ = load_student(d)
+        m, _ = load_student(d, map_location=device)
+        assert {t.device.type for t in [*m.parameters(), *m.buffers()]} == {torch.device(device).type}, d
+        with torch.no_grad(), exact_fp32():
+            for pv, pos in batches[:2]:
+                want = student_tokens(cpu, (pv, pos)).float()
+                got = student_tokens(m, (pv.to(device), pos.to(device))).float().cpu()
+                rel = float(((got - want) ** 2).sum() / (want**2).sum())
+                assert rel <= 1e-6, (d, rel)  # verify_export's tolerance: a GPU kernel may round across a level boundary
 
 
 def test_ptq_methods(ptq_exports, float_student):

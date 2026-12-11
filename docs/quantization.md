@@ -94,6 +94,9 @@ Read off the checkpoints at the pinned revisions (`onboard_vlm/quant/google.py`,
     `ptq.json`).
   - On GPU, a different matmul kernel may round a value on a rounding boundary to the neighbouring level, hence a
     tolerance there.
+  - `tests/test_ptq.py` runs `scripts/ptq.py` with every method (RTN, MSE, GPTQ, Qronos; W8A8, W4A8, W4) on the CPU,
+    and on the GPU where there is one (`docs/setup_cscs.md` runs the suite on a GPU node): the source, the reloaded
+    export, the teacher and the images all on the device the jobs use.
   - The W8A8 teacher (section 8) is checked bit-identical to transformers' own load of Google's mobile checkpoint.
 
 ## 4. PTQ methods (`onboard_vlm/quant/ptq.py`; method = `<weights>-<activations>`)
@@ -182,6 +185,7 @@ Each export directory holds:
   - the calibration and val manifests;
   - the export check;
   - the val fidelity;
+  - the device it was made on (`device`, `device_name`: calibration statistics and GPTQ / Qronos round per device);
   - versions of Brevitas / transformers / torch.
 
 ## 7. QAT from a PTQ export (implemented; study to come)

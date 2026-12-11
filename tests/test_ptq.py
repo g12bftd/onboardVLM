@@ -13,7 +13,7 @@ import pytest
 import torch
 import yaml
 from conftest import QUANT_STUDENT as STUDENT
-from conftest import set_clip_ranges
+from conftest import DEVICES, set_clip_ranges
 from safetensors.torch import load_file
 
 from onboard_vlm.data.corpus import ImageCorpusDataset
@@ -160,9 +160,9 @@ def _source_run(out, run):
     _hydra(out, run)
 
 
-def _ptq(out, c, dc, *args):
+def _ptq(out, c, dc, *args, device="cpu"):
     cmd = [sys.executable, os.path.join(ROOT, "scripts", "ptq.py"), "--root", str(out), "--corpus_root", str(c), "--data_config", str(dc),
-           "--calib_images", "6", "--val_images", "4", "--calib_budgets", "70", "--device", "cpu", *args]
+           "--calib_images", "6", "--val_images", "4", "--calib_budgets", "70", "--device", device, *args]
     return subprocess.run(cmd, capture_output=True, text=True)
 
 
@@ -207,6 +207,7 @@ def test_ptq_script_exports(ptq_root, corpus):
             assert (v["images"], v["split"], v["teacher"]) == (4, "val", "tiny_it") and {e["sample_id"] for e in v["manifest"]} <= _ids(c, "val")
             assert 0 < v["quantized"]["fid_lm_cos"] <= 1 and 0 < v["float_bf16"]["fid_lm_cos"] <= 1
             assert info["versions"]["brevitas"] == "0.13.4" and info["used_calibration_images"] == ((fmt, method) != ("w4", "rtn"))
+            assert (info["device"], info["device_name"]) == ("cpu", None)
             m, cfg = load_student(str(d))
             assert cfg["quant"] == fmt and "load_teacher_weights" not in json.load(open(d / "student_config.json"))
     assert "w8a8ptq-rtn-clip-c6-w8a8" not in stdout and stdout.count("(the end of training: copied)") == 4 and "source: copied" not in stdout
@@ -227,6 +228,40 @@ def test_ptq_script_exports(ptq_root, corpus):
     r = _ptq(out, c, dc, "--runs", PREFIX + "L2_D24_*", "--formats", FORMATS, "--methods", METHODS)
     assert r.returncode == 0, r.stderr[-3000:]
     assert r.stdout.count("(2 already done)") == 4 and "1 run(s)" in r.stdout and " -> " not in r.stdout
+
+
+EVERY_METHOD = "rtn-clip,rtn-pct,mse-pct,gptq-pct,qronos-pct"
+
+
+@pytest.mark.parametrize("device", DEVICES)
+def test_ptq_script_every_method_on_the_device(ptq_root, corpus, tmp_path, device):
+    """scripts/ptq.py --device <device>, as the PTQ jobs run it (on the GPU), with every method (RTN, MSE, GPTQ, Qronos;
+    clip / pct activations) of a W8A8, a W4A8 and a weight-only format: the source, the export reloaded for its check
+    (load_student), the teacher and the images all on the device. Every export checks against the Brevitas model,
+    records the device it was made on, and loads and runs there."""
+    from onboard_vlm.quant.ptq import calibration_batches, student_tokens
+    from onboard_vlm.students.io import load_student
+
+    src_out, _ = ptq_root
+    c, dc = corpus
+    out = tmp_path / "out"
+    for sub in ("trajectories", "students"):
+        shutil.copytree(src_out / sub / RUN, out / sub / RUN)
+    shutil.copytree(src_out / "hydra", out / "hydra")
+    r = _ptq(out, c, dc, "--runs", RUN, "--formats", "w8a8,w4a8,w4", "--methods", EVERY_METHOD, device=device)
+    assert r.returncode == 0, r.stdout[-3000:] + r.stderr[-5000:]
+    want = [RUN.replace("_s0", f"-{f}ptq-{m}-c6_s0") for f in ("w8a8", "w4a8") for m in EVERY_METHOD.split(",")]
+    want += [RUN.replace("_s0", f"-w4ptq-{m}-c6_s0") for m in ("rtn", "mse", "gptq", "qronos")]
+    assert sorted(os.listdir(out / "students")) == sorted([RUN, *want])
+    for t in want:
+        info = json.load(open(out / "students" / t / "ptq.json"))
+        assert info["export_check"]["ok"] and info["device"] == device, (t, info["export_check"], info["device"])
+        assert (info["device_name"] is None) == (device == "cpu") and 0 < info["val"]["quantized"]["fid_lm_cos"] <= 1
+        m, _ = load_student(str(out / "students" / t), map_location=device)
+        pv, pos = calibration_batches(info["calibration"]["manifest"][:1], str(c), device, data_config=str(dc), split_def=SPLIT)[0]
+        with torch.no_grad():
+            y = student_tokens(m, (pv, pos))
+        assert y.device.type == device and y.shape == (pv.shape[1] // 9, STUDENT["out_dim"]) and torch.isfinite(y).all()
 
 
 def test_ptq_steps_and_the_final_copy(ptq_root, corpus, tmp_path):

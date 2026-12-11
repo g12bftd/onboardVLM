@@ -253,7 +253,9 @@ def quantize_export(src: str, dst: str, fmt: str, method: str, batches: list[Any
     if not check["ok"]:
         raise RuntimeError(f"{dst}: the export does not compute what the quantized model computes: {check}")
     info: dict[str, Any] = {"source": os.path.abspath(src), "source_sha256": sha256(os.path.join(src, "student.safetensors")), "format": fmt,
-                            "method": method, "used_calibration_images": data, "calibration": calib, "report": report, "export_check": check}
+                            "method": method, "used_calibration_images": data, "calibration": calib, "report": report, "export_check": check,
+                            "device": str(device),  # GPTQ / Qronos / the calibration's sums round per device
+                            "device_name": torch.cuda.get_device_name(torch.device(device)) if torch.device(device).type == "cuda" else None}
     if val is not None:
         if teacher is None:
             raise ValueError("the val fidelity needs the source run's teacher")
