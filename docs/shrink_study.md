@@ -122,7 +122,8 @@ python scripts/raw_scores.py                          # the table; <root>/tables
   (`checkpoints/<run>/*.ckpt`, written at every validation, i.e. every half epoch; `resume_ckpt=...
   validate_at_start=false`). A lock (`$ONBOARD_VLM_OUT/locks/<run>`) keeps two running jobs off one run.
   A resumed run replays the batches of its interrupted half epoch. If a checkpoint is corrupt, delete it: the
-  next attempt resumes from the next newest.
+  next attempt resumes from the next newest. A PTQ job's limit comes from its exports' estimated times, and attempt k
+  gets k times it, because an export cannot be split at a time limit (docs/quantization.md, section 9).
 * **Evaluations.** One job per training job, after all of its attempts (`afterany`), with `--require_trained`:
   only finished runs are evaluated, so `last` is always the end of training (the last trajectory export; the final
   export `students/<run>` is the best-val checkpoint, the same weights when the best validation was the last one).

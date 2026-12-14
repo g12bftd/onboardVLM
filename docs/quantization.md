@@ -337,17 +337,29 @@ python scripts/raw_scores.py
 python scripts/ptq.py --runs lit_e2b_it_full280_mse_mx0.0_lr0.001_L8_D384_x1-none_s0 --formats w8a8,w4a8 --methods rtn-clip,gptq-pct
 ```
 
-`--sizes grid` takes every size of `--depths` x `--widths`. PTQ jobs run one source run per GPU, four per node, after
-the source's training (`--ptq-time`, default 12 h). They are resumable: each export is written atomically and finished
-ones are skipped. `scripts/ptq.py` does the cheapest methods first (rtn, mse, gptq, qronos), so an export too long for
-a job's time limit holds up only the more expensive ones. Each PTQ run quantizes its source's end-of-training export
+`--sizes grid` takes every size of `--depths` x `--widths`. PTQ jobs (`scripts/slurm/ptq_packs.py`) run after the
+sources' training: one GPU process per GPTQ or Qronos export, and one per source for its RTN exports and one for its
+MSE exports, four processes per node job, longest first. Each job's time limit is sized to its longest process:
+1.5 x (5 minutes of start-up + its estimated time), rounded up to 15 minutes, and attempt k of a job gets k times
+that. The estimates come from exports measured on GH200 nodes. GPTQ and Qronos pass the calibration images through
+the model up to each of the 4 L + 1 layer groups they optimise, so an export takes about c x L^2 seconds, with c = 8.4
+(GPTQ), 17.5 (GPTQ, quantized activations), 22.1 (Qronos) and 56.8 (Qronos, quantized activations), nearly the same at
+384 and 512 wide. A 16-layer Qronos W8A8 export takes about 4 hours, a 12-layer GPTQ W4 export about 20 minutes.
+Spreading the exports over the GPUs gives jobs of a few hours, which a busy queue starts much sooner than the ~20-hour
+job a 16-layer source made when all its exports ran in turn on one GPU, and it leaves fewer GPUs idle. Each export is
+computed exactly as before; only where it runs changes. `--ptq-time` sets one limit for every PTQ job instead. The jobs
+are resumable: each export is written atomically, finished ones are skipped, and a process that runs out of time loses
+only the export in progress. Within a process, `scripts/ptq.py` does the cheapest methods first (rtn, mse, gptq,
+qronos). Each PTQ run quantizes its source's end-of-training export
 once. `--study ptq` on seed 0 finds `--study ptq_select`'s PTQ runs of the chosen methods (the same names) done, and
 only evaluates them.
 
 **On 30-minute debug nodes**, one hidden width at a time. `--partition debug` puts the PTQ jobs on debug, at most
 00:30:00 each with 12 attempts (`--retries`). Each attempt continues from the finished exports, so a job needs about
-as many attempts as half hours of work. `--eval-partition normal` keeps the benchmark evaluations, whose single
-benchmarks take longer than 30 minutes, on normal nodes.
+as many attempts as half hours of work. A single export longer than 30 minutes never finishes there; the launcher
+warns about it. By the estimates above, at the grid's depths that is Qronos with quantized activations from 8 layers,
+Qronos without them and GPTQ with them from 12 layers, and GPTQ without them at 16 layers. `--eval-partition normal`
+keeps the benchmark evaluations, whose single benchmarks take longer than 30 minutes, on normal nodes.
 
 ```bash
 S="bash scripts/slurm/submit_shrink_study.sh --account <project>"

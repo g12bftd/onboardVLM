@@ -298,42 +298,99 @@ def test_quant_study_jobs(tmp_path):
     assert "ovlm-check-quant-e2b" not in _jobs(log)[0]
 
 
+def _spec(tmp_path, job):
+    return (tmp_path / "logs" / "packs" / f"{job}.txt").read_text().splitlines()
+
+
 def test_ptq_study_jobs(tmp_path):
-    """One PTQ process (GPU) per source run, after its training (afterany: a finished source is quantized even if a
-    sibling failed; scripts/ptq.py refuses untrained ones); ptq_select is never evaluated, ptq is, after the PTQ job."""
+    """PTQ after the sources' training (afterany: a finished source is quantized even if a sibling failed; scripts/ptq.py
+    refuses untrained ones): one GPU process per GPTQ / Qronos export, one per source for its RTN and one for its MSE
+    exports, longest first, 4 per node job, a trained source's never waiting for another's training; each job's time
+    limit from its longest process, attempt k k times that. ptq_select is never evaluated, ptq is, after its PTQ job."""
     _seed0_run(tmp_path)
     bin_, log = _fake_slurm(tmp_path)
     base = ["--account", "x", "--sizes", "8x384", "--seeds", "0,1", "--evals", "lmms", "--lmms-tasks", "six", "--", "allow_missing_sources=true"]
     r = _launch(tmp_path, "--study", "ptq_select", *base, bin_=bin_)
     assert r.returncode == 0, r.stderr
     jobs, attempts = _jobs(log)
-    packs = {i for n, ids in attempts.items() if n.startswith("ovlm-pack-ptq_select") for i in ids}
-    ptq = [j for n, j in jobs.items() if n.startswith("ovlm-ptq-ptq_select")]
-    assert len(ptq) == 1 and ptq[0][2].startswith("afterany:") and set(map(int, ptq[0][2][9:].split(":"))) == packs
+    args = {int(ln.split(" ", 1)[0]): ln.split(" ", 1)[1] for ln in (tmp_path / "submitted.args").read_text().splitlines()}
+    train = {i for n, ids in attempts.items() if n.startswith("ovlm-pack-ptq_select") for i in ids}
+    ptq = sorted((n for n in jobs if n.startswith("ovlm-ptq-ptq_select")), key=lambda n: int(n.rsplit("-", 1)[1]))
     assert not any(n.startswith("ovlm-eval") for n in jobs)  # selection uses ptq.json's val fidelity only
-    spec = (tmp_path / "logs" / "packs" / f"{ptq[0][1]}.txt").read_text().splitlines()
-    assert [ln.split()[0] for ln in spec] == [f"ptq-{P}L8_D384_x1-none_s{s}" for s in (0, 1)]
-    assert all(" scripts/ptq.py --runs " in ln and " --calib_images 512 --calib_seed 0" in ln for ln in spec)
-    assert "--plan w8a8:rtn-clip,w8a8:rtn-pct,w8a8:mse-pct,w8a8:gptq-pct,w8a8:qronos-pct,w4a8:rtn-clip," in spec[0] and spec[0].endswith(
-        "w2:rtn,w2:mse,w2:gptq,w2:qronos --calib_images 512 --calib_seed 0")
-    runs = (tmp_path / "logs" / "packs" / f"{ptq[0][1]}.runs").read_text().split()
-    assert len(runs) == 2 * 27 and f"{P}L8_D384_x1-none-w4a8ptq-gptq-pct_s1" in runs
+    src = {s: f"{P}L8_D384_x1-none_s{s}" for s in (0, 1)}
+    a8 = [f"{f}:{m}" for f in ("w8a8", "w4a8", "w2a8") for m in ("rtn-clip", "rtn-pct", "mse-pct", "gptq-pct", "qronos-pct")]
+    wo = [f"{f}:{m}" for f in ("w8", "w4", "w2") for m in ("rtn", "mse", "gptq", "qronos")]
+    seen = {0: [], 1: []}
+    for n in ptq:
+        spec, runs = _spec(tmp_path, n), (tmp_path / "logs" / "packs" / f"{n}.runs").read_text().split()
+        assert 1 <= len(spec) <= 4
+        seeds = {int(ln.split(" --runs ")[1].split()[0][-1]) for ln in spec}
+        assert len(seeds) == 1  # the trained seed 0 never waits for seed 1's training
+        s = seeds.pop()
+        dep = jobs[n][2]
+        assert (dep == "-") if s == 0 else (dep.startswith("afterany:") and set(map(int, dep[9:].split(":"))) == train)
+        for ln in spec:
+            name, entry, *rest = ln.split()
+            assert entry == "scripts/ptq.py" and rest[:2] == ["--runs", src[s]] and rest[-4:] == ["--calib_images", "512", "--calib_seed", "0"]
+            plan = rest[3].split(",")
+            assert rest[2] == "--plan" and (name == f"ptq-{src[s]}-{plan[0].split(':')[1].split('-')[0]}" if len(plan) > 1 else
+                                            name == f"ptq-{src[s][:-3]}-{plan[0].replace(':', 'ptq-')}_s{s}")
+            seen[s] += plan
+        assert sorted(runs) == sorted(f"{src[s][:-3]}-{fm.replace(':', 'ptq-')}_s{s}" for ln in spec for fm in ln.split()[5].split(","))
+    for s in (0, 1):
+        assert sorted(seen[s]) == sorted(a8 + wo)  # every export once, in 14 processes: rtn, mse, 6 GPTQ, 6 Qronos
+    first = [n for n in ptq if jobs[n][2] == "-"]
+    assert len(first) == 4 and [len(_spec(tmp_path, n)) for n in first] == [4, 4, 4, 2]
+    longest = [ln.split()[0] for ln in _spec(tmp_path, first[0])]  # the 8-layer Qronos W*A8 exports, then the RTN ones
+    assert longest == [f"ptq-{src[0][:-3]}-{f}ptq-qronos-pct_s0" for f in ("w8a8", "w4a8", "w2a8")] + [f"ptq-{src[0]}-rtn"]
+    # 1.5 x (5 min + 56.8 s x 8^2), rounded up to 15 minutes: 1:45; attempt k: k x 1:45
+    assert [re.search(r"--time=(\S+)", args[i]).group(1) for i in attempts[first[0]]] == ["01:45:00", "03:30:00", "05:15:00"]
+    assert [re.search(r"--time=(\S+)", args[i]).group(1) for i in attempts[first[-1]]] == ["00:30:00", "01:00:00", "01:30:00"]
     log.unlink()
     r = _launch(tmp_path, "--study", "ptq", "--formats", "w4a8", "--methods", "gptq-pct", "--calib-images", "128", *base, bin_=bin_)
     assert r.returncode == 0, r.stderr
     jobs, attempts = _jobs(log)
-    ptq = [j for n, j in jobs.items() if n.startswith("ovlm-ptq-ptq")]
-    assert len(ptq) == 1
-    spec = (tmp_path / "logs" / "packs" / f"{ptq[0][1]}.txt").read_text()
-    assert "--plan w4a8:gptq-pct --calib_images 128 --calib_seed 0" in spec
-    ev = [j for n, j in jobs.items() if n.startswith("ovlm-eval-ptq") and "ptq-gptq-pct-c128" in j[3]]
-    assert len(ev) == 1 and ev[0][2] == "afterany:" + ":".join(map(str, attempts[ptq[0][1]]))
-    assert all(f"{P}L8_D384_x1-none-w4a8ptq-gptq-pct-c128_s{s}" in ev[0][3] for s in (0, 1)) and "--teacher_config gemma4_e2b " in ev[0][3]
+    ptq = [n for n in jobs if n.startswith("ovlm-ptq-ptq")]
+    assert len(ptq) == 2  # seed 0 now, seed 1 after its training
+    for n in ptq:
+        (ln,) = _spec(tmp_path, n)
+        assert "--plan w4a8:gptq-pct --calib_images 128 --calib_seed 0" in ln
+        run = ln.split()[0][len("ptq-"):]
+        assert run.endswith("-w4a8ptq-gptq-pct-c128_s" + ln.split(" --runs ")[1].split()[0][-1])
+        ev = [j for e, j in jobs.items() if e.startswith("ovlm-eval-ptq") and run in j[3]]
+        assert len(ev) == 1 and ev[0][2] == "afterany:" + ":".join(map(str, attempts[n])) and "--teacher_config gemma4_e2b " in ev[0][3]
+
+
+def test_ptq_cost_model_and_packs():
+    """scripts/slurm/ptq_packs.py: its estimates reproduce the measured exports, the time limit has its margin, and the
+    processes and node jobs are formed as documented."""
+    import importlib.util
+
+    spec = importlib.util.spec_from_file_location("ptq_packs", os.path.join(ROOT, "scripts", "slurm", "ptq_packs.py"))
+    pp = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(pp)
+    measured = [(12, "w2", "gptq", 1171), (16, "w4", "gptq", 2156), (16, "w4a8", "gptq-pct", 4486), (4, "w4", "qronos", 351),
+                (4, "w2", "qronos", 352), (8, "w8", "qronos", 1413), (12, "w8a8", "qronos-pct", 8179)]
+    for layers, fmt, method, sec in measured:
+        assert abs(pp.export_seconds(layers, fmt, method) / sec - 1) < 0.05, (layers, fmt, method)
+    assert pp.layers_of(f"{P}L12_D512_x1-none_s0") == 12 and pp.layers_of("other_run") == 16
+    assert pp.time_limit(0) == 30 * 60 and pp.time_limit(10**6) == 24 * 3600
+    assert pp.time_limit(14541) == 6 * 3600 + 15 * 60  # 16-layer Qronos W8A8: 1.5 x (5 min + 4:02) -> 6:15
+    assert pp.hms(22500) == "06:15:00"
+    rows = [("a", f"{P}L16_D512_x1-none_s0", "w8a8:qronos-pct", ""), ("b", f"{P}L16_D512_x1-none_s0", "w8a8:rtn-clip", ""),
+            ("c", f"{P}L16_D512_x1-none_s0", "w4:rtn", ""), ("d", f"{P}L16_D512_x1-none_s0", "w4:mse", ""),
+            ("e", f"{P}L4_D512_x1-none_s1", "w4:gptq", "7:8")]
+    procs = pp.processes(rows)
+    assert [(p["name"], p["plan"], p["runs"]) for p in procs] == [
+        ("ptq-a", ["w8a8:qronos-pct"], ["a"]), (f"ptq-{P}L16_D512_x1-none_s0-rtn", ["w8a8:rtn-clip", "w4:rtn"], ["b", "c"]),
+        (f"ptq-{P}L16_D512_x1-none_s0-mse", ["w4:mse"], ["d"]), ("ptq-e", ["w4:gptq"], ["e"])]
+    assert [[p["name"] for p in k] for k in pp.packs(procs, 2)] == [["ptq-a", f"ptq-{P}L16_D512_x1-none_s0-rtn"],
+                                                                    [f"ptq-{P}L16_D512_x1-none_s0-mse"], ["ptq-e"]]
 
 
 def test_debug_partition(tmp_path):
     """--partition debug: PTQ (and training) jobs on debug, at most 30 minutes, 12 attempts each; --eval-partition: the
-    evaluations elsewhere with their own time limit. A width's students: one PTQ process per GPU, 4 per node job."""
+    evaluations elsewhere with their own time limit. A width's students: one RTN process each, one per GPU, 4 per node job."""
     _seed0_run(tmp_path)
     bin_, log = _fake_slurm(tmp_path)
     sizes = "2x256,4x256,8x256,12x256,16x256"
@@ -347,7 +404,7 @@ def test_debug_partition(tmp_path):
     assert len(ptq) == 2  # 5 source runs: 4 + 1 GPUs
     specs = [(tmp_path / "logs" / "packs" / f"{n}.txt").read_text().splitlines() for n in ptq]
     assert sorted(len(x) for x in specs) == [1, 4] and {ln.split()[0] for x in specs for ln in x} == {
-        f"ptq-{P}L{z.split('x')[0]}_D256_x1-none_s0" for z in sizes.split(",")}
+        f"ptq-{P}L{z.split('x')[0]}_D256_x1-none_s0-rtn" for z in sizes.split(",")}
     for n, ids in attempts.items():
         part = "debug" if n.startswith(("ovlm-ptq", "ovlm-pack")) else "normal"
         t = "00:30:00" if part == "debug" else ("24:00:00" if n.startswith("ovlm-eval") else None)
@@ -366,4 +423,4 @@ def test_debug_partition(tmp_path):
     jobs, attempts = _jobs(log)
     assert all(len(ids) == 2 for ids in attempts.values()) and any(n.startswith("ovlm-check-quant") for n in attempts)
     r = _launch(tmp_path, "--study", "ptq_select", "--sizes", "4x256", "--partition", "debug", "--status")
-    assert r.returncode == 0 and "(00:30:00 on debug, 12 attempts, 1 source runs, one per GPU)" in r.stderr
+    assert r.returncode == 0 and "(00:30:00 on debug, 12 attempts, 4 GPU process(es), longest ~00:27:00)" in r.stderr

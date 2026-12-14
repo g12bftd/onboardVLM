@@ -122,7 +122,7 @@ while [ $# -gt 0 ]; do
     --md-scale) MD_SCALE="$2"; shift 2 ;;            # MD weight scale of the objective / multiplex studies (a decimal, e.g. 10.0)
     --evals) EVALS="$2"; shift 2 ;;                  # trajectory evaluations (drop lmms to skip the full general suite)
     --lmms-steps) LMMS_STEPS="$2"; shift 2 ;;        # exports that get the full general suite: last | first,last | all
-    --per-node) PER_NODE="$2"; shift 2 ;;            # training runs per node job, one per GPU (default 4)
+    --per-node) PER_NODE="$2"; shift 2 ;;            # training runs (PTQ: processes) per node job, one per GPU (default 4)
     --init) LIT_INIT="$2"; shift 2 ;;                # teacher | random: the student's initialisation (lit/base studies)
     --sizes) SIZES="${2//,/ }"; shift 2 ;;           # quant / ptq / qat / loop / zo / zo_lr studies: <layers>x<width>, comma-separated (ptq: or grid)
     --formats) PTQ_FORMATS="$2"; shift 2 ;;          # ptq / qat studies: quantization formats, comma-separated
@@ -130,7 +130,8 @@ while [ $# -gt 0 ]; do
     --methods) PTQ_METHODS="$2"; shift 2 ;;          # ptq studies: PTQ methods <weights>-<activations>, comma-separated
     --calib-images) CALIB_IMAGES="$2"; shift 2 ;;    # ptq studies: calibration images (default 512)
     --calib-seed) CALIB_SEED="$2"; shift 2 ;;        # ptq studies: seed of the calibration images (default 0)
-    --ptq-time) PTQ_TIME="$2"; GIVEN+="ptq-time "; shift 2 ;;  # ptq studies: time limit of a PTQ job (default 12:00:00)
+    --ptq-time) PTQ_TIME="$2"; GIVEN+="ptq-time "; shift 2 ;;  # ptq studies: one time limit for every PTQ job (default: each job's
+                                                     # own, from its exports' estimated times: scripts/slurm/ptq_packs.py)
     --zo-lrs) ZO_LRS="${2//,/ }"; shift 2 ;;         # zo_lr study: MeZO learning rates, decimals
     --zo-lr) ZO_LR="$2"; shift 2 ;;                  # zo study: MeZO's learning rate (all parameters), a decimal
     --zo-lr-nh) ZO_LR_NH="$2"; shift 2 ;;            # zo study: MeZO's learning rate (norms + head; default --zo-lr)
@@ -339,12 +340,17 @@ secs() {  # secs <[D-]HH:MM:SS>: seconds
 limit() {  # limit <time> <partition>: the time, at most the debug partition's limit there
   if [ "$2" = debug ] && [ "$(secs "$1")" -gt "$(secs "$DEBUG_TIME")" ]; then echo "$DEBUG_TIME"; else echo "$1"; fi
 }
-chain() {  # [PART=<partition>] chain <job-name> <time> <job ids to wait for (afterany), or ""> <batch script> <args...>: prints the attempts' ids
-  local name="$1" time="$2" dep="$3" part="${PART:-}" ids="" id k d; shift 3
-  time="$(limit "$time" "$part")"
+hms() { printf '%02d:%02d:%02d' $(( $1 / 3600 )) $(( $1 % 3600 / 60 )) $(( $1 % 60 )); }  # hms <seconds>: HH:MM:SS
+chain() {  # [PART=<partition>] [GROW=1] chain <job-name> <time> <job ids to wait for (afterany), or ""> <batch script> <args...>: prints
+  # the attempts' ids. GROW=1: attempt k gets k x <time> (at most 24 hours, or <time> if longer): for jobs whose work
+  # cannot be split at a time limit (a PTQ export is redone whole), so an attempt that ran out of time is not repeated as is
+  local name="$1" time="$2" dep="$3" part="${PART:-}" ids="" id k d t base cap; shift 3
+  base="$(secs "$time")"; cap=$(( base > 86400 ? base : 86400 ))
   for ((k = 1; k <= RETRIES; k++)); do  # attempt k runs only if attempts 1 .. k-1 all ended without success
     if [ "$k" -eq 1 ]; then d="${dep:+afterany:$dep}"; else d="afternotok:$ids"; fi
-    id=$(sbatch --parsable --account="$ACCOUNT" ${part:+--partition=$part} --time="$time" --job-name="$name" --output="$SLURM_LOG_DIR/%x-%j.out" \
+    t="$time"; if [ -n "${GROW:-}" ]; then t="$(hms $(( base * k < cap ? base * k : cap )))"; fi
+    t="$(limit "$t" "$part")"
+    id=$(sbatch --parsable --account="$ACCOUNT" ${part:+--partition=$part} --time="$t" --job-name="$name" --output="$SLURM_LOG_DIR/%x-%j.out" \
       --kill-on-invalid-dep=yes ${d:+--dependency=$d} "$@") || { echo "  FAILED   sbatch of $name (attempt $k): run this again later" >&2; return 1; }
     ids="${ids:+$ids:}${id%%;*}"
   done
@@ -553,26 +559,35 @@ if [ ${#TODO[@]} -gt 0 ]; then
   done
 fi
 
-if [ ${#PTQ[@]} -gt 0 ]; then  # PTQ: one source run per GPU (all its formats x methods), $PER_NODE per node job, after its training
-  declare -A PLAN TARGETS; SRCS=()
-  for p in "${PTQ[@]}"; do
-    IFS='|' read -r r src fm <<< "$p"
-    [ -n "${PLAN[$src]+x}" ] || SRCS+=("$src")
-    PLAN[$src]="${PLAN[$src]:+${PLAN[$src]},}$fm"; TARGETS[$src]="${TARGETS[$src]:-} $r"
-  done
-  for ((k = 0; k * PER_NODE < ${#SRCS[@]}; k++)); do
-    PN="ovlm-ptq-${STUDY}-${STAMP}-$k"; part=("${SRCS[@]:k*PER_NODE:PER_NODE}"); deps=() members=()
-    for src in "${part[@]}"; do [ -z "${TRAIN_JOB[$src]:-}" ] || deps+=("${TRAIN_JOB[$src]}"); read -r -a t <<< "${TARGETS[$src]}"; members+=("${t[@]}"); done
-    dep="$(printf '%s\n' "${deps[@]}" | tr ':' '\n' | sed '/^$/d' | sort -u | paste -sd:)"
+if [ ${#PTQ[@]} -gt 0 ]; then  # PTQ, after the sources' training: one GPU process per GPTQ / Qronos export, one per source run for
+  # its RTN and one for its MSE exports, $PER_NODE per node job, longest first, each job's time limit sized to its longest
+  # process (scripts/slurm/ptq_packs.py: the cost model, measured); attempt k of a job gets k x its limit (chain GROW=1)
+  PLAN_OUT="$(for p in "${PTQ[@]}"; do IFS='|' read -r r src fm <<< "$p"; echo "$r|$src|$fm|${TRAIN_JOB[$src]:-}"; done \
+    | "$PY" "$CODE/scripts/slurm/ptq_packs.py" --per-node "$PER_NODE")" || { echo "scripts/slurm/ptq_packs.py failed" >&2; exit 1; }
+  mapfile -t PROCS <<< "$PLAN_OUT"
+  NPK=$(( $(printf '%s\n' "${PROCS[@]}" | cut -f1 | sort -n | tail -1) + 1 ))
+  for ((k = 0; k < NPK; k++)); do
+    PN="ovlm-ptq-${STUDY}-${STAMP}-$k"; lines=() names=() members=() dep="" t="" est=0 one=0
+    for ln in "${PROCS[@]}"; do  # <job> <time limit> <estimated seconds> <longest export> <process> <source run> <plan> <ptq runs> <group>
+      IFS=$'\t' read -r pk plim psec pmax pname psrc pplan pruns pgroup <<< "$ln"
+      [ "$pk" = "$k" ] || continue
+      t="$plim"; dep="$pgroup"; [ "$psec" -le "$est" ] || est="$psec"; [ "$pmax" -le "$one" ] || one="$pmax"
+      lines+=("$pname scripts/ptq.py --runs $psrc --plan $pplan --calib_images $CALIB_IMAGES --calib_seed $CALIB_SEED")
+      names+=("$pname"); IFS=, read -r -a rr <<< "$pruns"; members+=("${rr[@]}")
+    done
+    if given ptq-time; then t="$PTQ_TIME"; fi
+    t="$(limit "$t" "$PARTITION")"
+    if [ $(( one + 300 )) -gt "$(secs "$t")" ]; then  # an export is written whole or not at all
+      echo "  note     $PN: an export of it is estimated at $(hms "$one"), more than the time limit $t: it would never finish" >&2
+    fi
+    grow=""; [ "$RETRIES" -le 1 ] || [ "$PARTITION" = debug ] || grow=" (attempt k: k x the limit)"
+    desc="$t${PARTITION:+ on $PARTITION}, $RETRIES attempts$grow, ${#names[@]} GPU process(es), longest ~$(hms "$est")"
     if [ -n "$DRY" ]; then
-      id="<$PN>"; echo "  submit   $PN ($(limit "$PTQ_TIME" "$PARTITION")${PARTITION:+ on $PARTITION}, $RETRIES attempts, ${#part[@]} source runs, one per GPU)${dep:+ after $dep}: ${part[*]}" >&2
-    else
-      mkdir -p "$PACK_DIR"; : > "$PACK_DIR/$PN.txt"
-      for src in "${part[@]}"; do  # afterany: a source that did not train fails its line (and its evaluations find no export)
-        echo "ptq-$src scripts/ptq.py --runs $src --plan ${PLAN[$src]} --calib_images $CALIB_IMAGES --calib_seed $CALIB_SEED" >> "$PACK_DIR/$PN.txt"
-      done
-      printf '%s\n' "${members[@]}" > "$PACK_DIR/$PN.runs"
-      id="$(PART="$PARTITION" chain "$PN" "$PTQ_TIME" "$dep" "$CODE/scripts/slurm/run_pack.sbatch" "$PACK_DIR/$PN.txt")"
+      id="<$PN>"; echo "  submit   $PN ($desc)${dep:+ after $dep}: ${names[*]}" >&2
+    else  # afterany: a source that did not train fails its line (and its evaluations find no export)
+      mkdir -p "$PACK_DIR"; printf '%s\n' "${lines[@]}" > "$PACK_DIR/$PN.txt"; printf '%s\n' "${members[@]}" > "$PACK_DIR/$PN.runs"
+      id="$(GROW=1 PART="$PARTITION" chain "$PN" "$t" "$dep" "$CODE/scripts/slurm/run_pack.sbatch" "$PACK_DIR/$PN.txt")"
+      echo "           ($desc)" >&2
     fi
     echo "           quantizes: ${members[*]}" >&2
     for r in "${members[@]}"; do TRAIN_JOB[$r]="$id"; done
