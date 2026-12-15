@@ -3,6 +3,7 @@
 import json
 import os
 import re
+import shutil
 import subprocess
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
@@ -57,7 +58,8 @@ SEED0 = ["+experiment=lit/base", "teacher=gemma4_e2b", "input=full280", "objecti
 
 def _fake_slurm(tmp_path):
     """sbatch / squeue stand-ins: sbatch records '<id> <job name> <dependency> <args>' (and '<id> <every argument>' in
-    <log>.args); squeue lists every job as queued ('<id> <name>', or '<id> <partition>' when asked for %P)."""
+    <log>.args); squeue lists every job as queued ('<id> <name>', or '<id> <partition>' when asked for %P), or none
+    with FAKE_SQUEUE_EMPTY set (they have all finished)."""
     bin_ = tmp_path / "fakebin"
     bin_.mkdir(exist_ok=True)
     log = tmp_path / "submitted"
@@ -67,6 +69,7 @@ for a in "$@"; do case "$a" in --job-name=*) name="${{a#*=}}" ;; --dependency=*)
 echo "$n $name $dep ${{rest[*]}}" >> {log}; echo "$n $*" >> {log}.args; echo "$n;cluster"
 """)
     (bin_ / "squeue").write_text(f"""#!/bin/bash
+[ -z "${{FAKE_SQUEUE_EMPTY:-}}" ] || exit 0  # every job already finished
 if [[ "$*" == *%P* ]]; then [ -f {log}.args ] && sed -E 's/^([0-9]+) .*--partition=([^ ]+).*/\\1 \\2/; t; s/^([0-9]+) .*/\\1 normal/' {log}.args; exit 0; fi
 [ -f {log} ] && awk '{{print $1, $2}}' {log}; exit 0
 """)
@@ -459,3 +462,66 @@ def test_debug_partition(tmp_path):
     assert all(len(ids) == 2 for ids in attempts.values()) and any(n.startswith("ovlm-check-quant") for n in attempts)
     r = _launch(tmp_path, "--study", "ptq_select", "--sizes", "4x256", "--partition", "debug", "--status")
     assert r.returncode == 0 and "(00:30:00 on debug, 2 attempts, 4 GPU process(es), longest ~00:27:00)" in r.stderr
+
+
+def test_debug_evals_feeder(tmp_path):
+    """scripts/slurm/debug_evals.sh: evaluations on debug at most 2 jobs at a time (CSCS' debug QOS), one student per
+    30-minute job with each benchmark over the node's GPUs (--lmms_dp); the next students once those have left the queue;
+    a student still not evaluated is submitted again (its finished benchmarks are kept), at most --tries times; it stops
+    when every evaluation is done (exit 0), or when the rest is given up (exit 1)."""
+    _seed0_run(tmp_path)
+    out = tmp_path / "out"
+    runs = [f"{P}L8_D384_x1-none-{f}ptq-rtn-clip_s0" for f in ("w8a8", "w4a8", "w2a8")]
+    for r in runs:
+        (out / "students" / r).mkdir(parents=True)
+        (out / "students" / r / "student.safetensors").write_bytes(b"x")
+        (out / "trajectories" / r / "step_00000010").mkdir(parents=True)
+    bin_, log = _fake_slurm(tmp_path)
+    env = {**_env(tmp_path), "PATH": f"{bin_}:{_env(tmp_path)['PATH']}"}
+
+    def feed(*extra):
+        return subprocess.run(["bash", os.path.join(ROOT, "scripts", "slurm", "debug_evals.sh"), "--account", "x", "--study", "ptq",
+                               "--sizes", "8x384", "--seeds", "0", "--formats", "w8a8,w4a8,w2a8", "--methods", "rtn-clip", "--evals", "lmms",
+                               "--lmms-tasks", "six", "--poll", "0", *extra, "--", "allow_missing_sources=true"],
+                              capture_output=True, text=True, env=env)
+
+    def evaluated(r):
+        d = out / "trajectories" / r / "step_00000010" / "eval" / "lmms" / "m"
+        d.mkdir(parents=True)
+        (d / "r_results.json").write_text(json.dumps({"results": {t: {} for t in ("textvqa_val", "chartqa", "pope", "cv_bench_2d",
+                                                                                      "cv_bench_3d", "vizwiz_vqa_val")}}))
+
+    def submitted():
+        jobs, attempts = _jobs(log)
+        args = {int(ln.split(" ", 1)[0]): ln.split(" ", 1)[1] for ln in (tmp_path / "submitted.args").read_text().splitlines()}
+        got = []
+        for n, ids in attempts.items():
+            assert n.startswith("ovlm-eval-ptq") and len(ids) == 1, (n, ids)  # one attempt: the feeder retries
+            a = args[ids[0]]
+            assert "--partition=debug " in a and "--time=00:30:00 " in a and " --lmms_dp " in f"{a} ", a
+            got += [r for r in runs if f"/trajectories/{r} " in f"{a} "]
+            assert sum(f"/trajectories/{r} " in f"{a} " for r in runs) == 1, a  # one student per job
+        return got
+
+    r = feed("--rounds", "2")  # round 2: both still in the queue: nothing more
+    assert r.returncode == 0, r.stdout + r.stderr
+    assert submitted() == runs[:2] and "2 of your jobs on debug" in r.stdout
+    evaluated(runs[0])  # its job finished; runs[1]'s ran out of time
+    log.unlink()
+    (tmp_path / "submitted.args").unlink()
+    r = feed("--rounds", "1")
+    assert r.returncode == 0, r.stdout + r.stderr
+    assert sorted(submitted()) == sorted(runs[1:]) and f"submitted {runs[1]} (job 1 of at most 4)" in r.stdout
+    for x in runs[1:]:
+        evaluated(x)
+    log.unlink()
+    (tmp_path / "submitted.args").unlink()
+    r = feed()
+    assert r.returncode == 0 and "every evaluation is done" in r.stdout and not log.exists(), r.stdout + r.stderr
+    # --tries 1: students whose one job ended without their results are given up (the jobs finish at once here)
+    for x in runs[1:]:
+        shutil.rmtree(out / "trajectories" / x / "step_00000010" / "eval")
+    env["FAKE_SQUEUE_EMPTY"] = "1"
+    r = feed("--tries", "1")
+    assert r.returncode == 1 and sorted(submitted()) == sorted(runs[1:]), r.stdout + r.stderr
+    assert all(f"given up: {x} " in r.stdout for x in runs[1:]) and "every evaluation is done" not in r.stdout

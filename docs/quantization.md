@@ -361,10 +361,21 @@ benchmark longer than 30 minutes never finishes there (the launcher warns about 
 at the grid's depths that is Qronos with quantized activations from 8 layers, Qronos without them and GPTQ with them
 from 12 layers, and GPTQ without them at 16 layers. A submission that would put more than 2 jobs on debug, attempts
 and jobs already there included, submits nothing and says how many it needs (`ONBOARD_VLM_DEBUG_MAX_JOBS` sets the
-limit). Debug therefore suits one or two small jobs, e.g. one student's evaluation (`--only`, `--per-node 1`). An
-evaluation job there runs each suite benchmark over all 4 GPUs (`trajectory_eval.py --lmms_dp`: one process per GPU,
-each on a share of the questions, the scores of a single-process run), about 4x faster per benchmark: POPE 6-8
-minutes, CV-Bench 2D 7 and 3D 1.4 (measured that way); on one GPU, POPE takes up to ~30 minutes.
+limit). An evaluation job there runs each suite benchmark over all 4 GPUs (`trajectory_eval.py --lmms_dp`: one
+process per GPU, each on a share of the questions, the scores of a single-process run), about 4x faster per
+benchmark: POPE 6-8 minutes, CV-Bench 2D 7 and 3D 1.4 (measured that way); on one GPU, POPE takes up to ~30 minutes.
+
+**Many evaluations on debug: `scripts/slurm/debug_evals.sh`.** It takes the launcher's options and keeps debug fed
+from a login node: every 5 minutes, it submits the evaluations still to run, one student per 30-minute job
+(`--per-node 1 --retries 1`), while debug has room (2 jobs). A student whose job ran out of time keeps its finished
+benchmarks and is submitted again for the rest, at most `--tries` (4) jobs. Students waiting for a job elsewhere
+(e.g. their PTQ on normal nodes, whose single exports may exceed 30 minutes) are submitted once it has finished. It
+stops when every evaluation is done. `--background` detaches it (it survives logging out) and prints its log and
+process id.
+
+```bash
+bash scripts/slurm/debug_evals.sh --background --account <project> --study ptq --sizes 12x384,16x384 --seeds 0 --formats w8a8,w4,w2 --methods gptq-pct --evals lmms --lmms-tasks six -- allow_missing_sources=true
+```
 
 **Many evaluations: short jobs on normal nodes.** `--per-node 1 --eval-time 01:00:00` gives one job per student: its
 six benchmarks spread over the node's 4 GPUs, one per GPU (as the floating-point students were evaluated). That is
