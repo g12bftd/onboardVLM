@@ -525,3 +525,67 @@ def test_debug_evals_feeder(tmp_path):
     r = feed("--tries", "1")
     assert r.returncode == 1 and sorted(submitted()) == sorted(runs[1:]), r.stdout + r.stderr
     assert all(f"given up: {x} " in r.stdout for x in runs[1:]) and "every evaluation is done" not in r.stdout
+
+
+def test_eval_status(tmp_path):
+    """scripts/slurm/eval_status.sh: per evaluation job its state, run time, students and per-benchmark result lines (and,
+    for a job that did not complete, the end of its log); per student, the benchmarks with a result and those started
+    without one, with the end of their own log. --only / --last / --study select jobs."""
+    out, logs = tmp_path / "out", tmp_path / "logs"
+    (logs / "packs").mkdir(parents=True)
+    a, b, c = (f"{P}L12_D384_x1-none-{f}_s0" for f in ("w8a8ptq-gptq-pct", "w4a8ptq-gptq-pct", "w2a8ptq-gptq-pct"))
+    jobs = [("201", "ovlm-eval-ptq-1-0", "COMPLETED", "0:0", "00:21:40", a), ("202", "ovlm-eval-ptq-1-1", "TIMEOUT", "0:0", "00:30:07", b),
+            ("203", "ovlm-eval-ptq-2-0", "FAILED", "1:0", "00:00:31", c), ("204", "ovlm-eval-ptq-2-1", "PENDING", "0:0", "00:00:00", c),
+            ("205", "ovlm-eval-grid-1-0", "COMPLETED", "0:0", "00:20:00", f"{P}L8_D384_x1-none_s0")]
+    for jid, name, state, code, el, run in jobs:
+        (logs / "packs" / f"{name}.txt").write_text(f"{run} gemma4_e2b\n")
+    six = ("textvqa_val", "chartqa", "pope", "cv_bench_2d", "cv_bench_3d", "vizwiz_vqa_val")
+
+    def student(run, done, started):
+        ev = out / "trajectories" / run / "step_00000010" / "eval"
+        (ev / "lmms" / "m").mkdir(parents=True)
+        if done:
+            (ev / "lmms" / "m" / "r_results.json").write_text(json.dumps({"results": {t: {} for t in done}}))
+        for t in (*done, *started):
+            (ev / f"lmms_{t}.log").write_text(f"loading\nrunning {t}\n" + ("" if t in done else f"error in {t}\n"))
+
+    student(a, six, ())
+    student(b, six[:4], ("cv_bench_3d",))  # cut off on cv_bench_3d; vizwiz_vqa_val never started
+    student(c, (), ("textvqa_val",))
+    te = "[trajectory_eval]"
+    (logs / "ovlm-eval-ptq-1-0-201.out").write_text(f"job 201\n{te} 6 evaluations to run, 0 already done, on 4 GPU(s)\n"
+                                                    + "".join(f"{te} step_00000010 lmms/{t}: ok (3.1 min on GPU 0,1,2,3)\n" for t in six))
+    (logs / "ovlm-eval-ptq-1-1-202.out").write_text(f"{te} step_00000010 lmms/pope: ok (7.0 min on GPU 0,1,2,3)\n"
+                                                    "slurmstepd: error: *** JOB 202 ON nid001 CANCELLED AT 2026-12-15T10:30:07 DUE TO TIME LIMIT ***\n")
+    (logs / "ovlm-eval-ptq-2-0-203.out").write_text(f"{te} step_00000010 lmms/textvqa_val: FAILED (exit 1, see x.log) (0.2 min on GPU 0,1,2,3)\n"
+                                                    f"{te} 1 evaluation(s) failed\n")
+    bin_ = tmp_path / "fakebin"
+    bin_.mkdir()
+    (bin_ / "sacct").write_text("#!/bin/bash\ncat <<'X'\n" + "".join(f"{j}|{n}|debug|{s}|{e}|{el}|00:30:00\n" for j, n, s, e, el, _ in jobs)
+                                + "199|ovlm-pack-grid-1-0|normal|COMPLETED|0:0|01:00:00|02:00:00\nX\n")
+    (bin_ / "sacct").chmod(0o755)
+    env = {**_env(tmp_path), "PATH": f"{bin_}:{_env(tmp_path)['PATH']}"}
+
+    def status(*args):
+        r = subprocess.run(["bash", os.path.join(ROOT, "scripts", "slurm", "eval_status.sh"), *args], capture_output=True, text=True, env=env)
+        assert r.returncode == 0, r.stdout + r.stderr
+        return r.stdout
+
+    s = status("--study", "ptq")
+    assert "== job 201 ovlm-eval-ptq-1-0: COMPLETED (exit 0:0), ran 00:21:40 of 00:30:00 on debug" in s
+    assert f"   students: {a}\n" in s and f"   {te} step_00000010 lmms/chartqa: ok (3.1 min on GPU 0,1,2,3)" in s
+    assert "ovlm-eval-grid" not in s and "ovlm-pack" not in s
+    assert "== job 202 ovlm-eval-ptq-1-1: TIMEOUT (exit 0:0), ran 00:30:07 of 00:30:00 on debug" in s and "   | slurmstepd: error: *** JOB 202" in s
+    assert "   | job 201" not in s  # a completed job: its result lines only
+    assert f"{te} 1 evaluation(s) failed" in s and "== job 204 ovlm-eval-ptq-2-1: PENDING" in s
+    now = s.split("== these students now")[1]
+    assert f"   {a} (step_00000010):\n     eval/lmms: results for 6: " in now and f"{a} (step_00000010):\n     eval/lmms: results for 6: chartqa, cv_bench_2d, cv_bench_3d, pope, textvqa_val, vizwiz_vqa_val\n   {b}" in now
+    assert "eval/lmms: results for 4: chartqa, cv_bench_2d, pope, textvqa_val" in now
+    assert "eval/lmms/cv_bench_3d: started, NO RESULT (failed, or cut off by the time limit)" in now and "       | error in cv_bench_3d" in now
+    assert "vizwiz_vqa_val: started" not in now  # never started: no log
+    assert f"   {c} (step_00000010):\n     no benchmark result yet\n     eval/lmms/textvqa_val: started, NO RESULT (a job evaluating it is queued or running)" in now
+    s = status("--study", "ptq", "--only", "w4a8ptq")
+    assert "== job 202 " in s and "== job 201 " not in s and "== job 203 " not in s and a not in s and c not in s
+    s = status("--last", "1")
+    assert "== job 205 ovlm-eval-grid-1-0" in s and s.count("== job ") == 1 and f"{P}L8_D384_x1-none_s0: no export" in s
+    assert "no ovlm-eval-qat-* jobs in the last 2 day(s)" in status("--study", "qat")

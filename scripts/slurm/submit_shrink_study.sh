@@ -89,7 +89,7 @@
 # student's evaluation. Evaluation jobs on debug run each suite benchmark over all 4 GPUs (trajectory_eval.py
 # --lmms_dp; the same scores as on one GPU), ~4x faster per benchmark (POPE: 6-8 minutes, measured; ~4x that on one
 # GPU). Many evaluations: scripts/slurm/debug_evals.sh feeds them to debug two at a time, or short jobs on normal nodes
-# (e.g. --per-node 1 --eval-time 01:00:00, one student per job).
+# (e.g. --per-node 1 --eval-time 01:00:00, one student per job). What happened to them: scripts/slurm/eval_status.sh.
 #
 # --teacher gemma4_e2b | gemma4_e4b: the LM-input space distilled into (in every run name); --eval-vlms e2b,e4b also
 # evaluates every student in the other VLM (E3 + general suite, in eval_vlm_<key>/); --only '<glob>' keeps the

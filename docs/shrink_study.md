@@ -118,7 +118,8 @@ python scripts/raw_scores.py                          # the table; <root>/tables
   defaults to 2, and evaluation jobs run each suite benchmark over all 4 GPUs (`--lmms_dp`) so that one fits in an
   attempt. Debug takes at most 2 jobs per user, pending or running: a submission that would put more there submits
   nothing. `scripts/slurm/debug_evals.sh` feeds many evaluations to debug, two at a time, from a login node
-  (docs/quantization.md, section 9).
+  (docs/quantization.md, section 9). `scripts/slurm/eval_status.sh` shows what happened to evaluation jobs: state,
+  run time, per-benchmark result lines, the errors, and which benchmarks each student has a result for.
 * **Time limits.** Every job is a chain of `--retries` attempts (default 3): attempt k starts only if attempts
   1..k-1 did not succeed (`--dependency=afternotok`, `--kill-on-invalid-dep=yes`). `run_pack.sbatch` skips
   trained runs (`students/<run>/student.safetensors`) and resumes the others from their newest checkpoint

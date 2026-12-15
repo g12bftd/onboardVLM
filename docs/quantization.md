@@ -377,6 +377,18 @@ process id.
 bash scripts/slurm/debug_evals.sh --background --account <project> --study ptq --sizes 12x384,16x384 --seeds 0 --formats w8a8,w4,w2 --methods gptq-pct --evals lmms --lmms-tasks six -- allow_missing_sources=true
 ```
 
+**What happened to the evaluation jobs: `scripts/slurm/eval_status.sh`.** The launcher's `--status` says only whether
+a student has a result for every benchmark. This says why not, from Slurm's accounting, the logs and the result files
+(read-only): per job, its state, exit code, run time against its limit, its students and one line per benchmark
+(`ok (<minutes> min ...)` or `FAILED (..., see <log>)`), and the end of its log when it did not complete (the cause,
+e.g. the time limit); per student, the benchmarks with a result and those started without one, with the end of their
+own log (the error). The minutes per benchmark show whether a student fits one 30-minute job.
+
+```bash
+bash scripts/slurm/eval_status.sh --study ptq --days 1
+bash scripts/slurm/eval_status.sh --study ptq --only L12_D384_x1-none-w8a8ptq
+```
+
 **Many evaluations: short jobs on normal nodes.** `--per-node 1 --eval-time 01:00:00` gives one job per student: its
 six benchmarks spread over the node's 4 GPUs, one per GPU (as the floating-point students were evaluated). That is
 ~30-40 minutes, estimated from the measured 1-2 hours of a job of four students; POPE, the longest, takes up to ~30
