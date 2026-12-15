@@ -2,7 +2,9 @@
 # What happened to the evaluation jobs (ovlm-eval-*) of the last days, from Slurm's accounting, their logs and the result
 # files. Read-only: it submits and changes nothing.
 #
-#   bash scripts/slurm/eval_status.sh [--study ptq] [--days 2] [--last <n>] [--only <student pattern>] [--lines 15]
+#   bash scripts/slurm/eval_status.sh [--study ptq] [--days 2] [--last <n>] [--only <student pattern>] [--job <id>] [--lines 15]
+#   watch -n 30 bash scripts/slurm/eval_status.sh --job <id> --lines 1     # a running job, refreshed: its benchmarks so far
+#                                                                          # and the progress of the one it is on
 #
 # 1. One block per job (every attempt; oldest first): its state, exit code, run time against its time limit, partition,
 #    the students it evaluates (its pack file, $SLURM_LOG_DIR/packs/<job name>.txt) and the lines scripts/trajectory_eval.py
@@ -14,14 +16,15 @@
 #    again runs only the benchmarks without a result.
 #
 # Options: --study <study> (jobs ovlm-eval-<study>-*; default every study), --days <n> (default 2), --last <n> (only the
-# n latest jobs), --only <pattern> (jobs evaluating a student whose name contains it), --lines <n> (log lines, default 15).
+# n latest jobs), --only <pattern> (jobs evaluating a student whose name contains it), --job <id> (that job only),
+# --lines <n> (log lines, default 15).
 set -uo pipefail
 HERE="$(cd "$(dirname "$0")" && pwd)"
 [ -n "${ONBOARD_VLM_OUT:-}" ] || source "$HERE/../paths.sh" >/dev/null
 OUT="$ONBOARD_VLM_OUT"
 LOGS="${SLURM_LOG_DIR:-$OUT/slurm}"
 PACKS="$LOGS/packs"
-STUDY="" DAYS=2 LAST=0 ONLY="" LINES=15
+STUDY="" DAYS=2 LAST=0 ONLY="" LINES=15 JOB=""
 while [ $# -gt 0 ]; do
   case "$1" in
     --study) STUDY="$2"; shift 2 ;;
@@ -29,15 +32,16 @@ while [ $# -gt 0 ]; do
     --last) LAST="$2"; shift 2 ;;
     --only) ONLY="$2"; shift 2 ;;
     --lines) LINES="$2"; shift 2 ;;
-    *) echo "unknown option $1 (--study, --days, --last, --only, --lines)" >&2; exit 2 ;;
+    --job) JOB="$2"; shift 2 ;;
+    *) echo "unknown option $1 (--study, --days, --last, --only, --job, --lines)" >&2; exit 2 ;;
   esac
 done
-for v in "$DAYS" "$LAST" "$LINES"; do [[ "$v" =~ ^[0-9]+$ ]] || { echo "--days / --last / --lines take whole numbers" >&2; exit 2; }; done
+for v in "$DAYS" "$LAST" "$LINES" ${JOB:+"$JOB"}; do [[ "$v" =~ ^[0-9]+$ ]] || { echo "--days / --last / --job / --lines take whole numbers" >&2; exit 2; }; done
 ME="${USER:-$(id -un)}"
 PREFIX="ovlm-eval-${STUDY:+$STUDY-}"
 
 # JobID|JobName|Partition|State|ExitCode|Elapsed|Timelimit, one line per job (allocations only), oldest first
-JOBS="$(sacct -X -n -P -u "$ME" -S "now-${DAYS}days" -o JobID,JobName,Partition,State,ExitCode,Elapsed,Timelimit 2>/dev/null \
+JOBS="$(sacct -X -n -P -u "$ME" -S "now-${DAYS}days" ${JOB:+-j "$JOB"} -o JobID,JobName,Partition,State,ExitCode,Elapsed,Timelimit 2>/dev/null \
   | awk -F'|' -v p="$PREFIX" 'index($2, p) == 1' | sort -t'|' -k1,1n)"
 students_of() { [ -f "$PACKS/$1.txt" ] && awk '{ print $1 }' "$PACKS/$1.txt" | sort -u; }
 if [ -n "$ONLY" ] && [ -n "$JOBS" ]; then
@@ -47,7 +51,7 @@ if [ -n "$ONLY" ] && [ -n "$JOBS" ]; then
 fi
 [ "$LAST" -eq 0 ] || [ -z "$JOBS" ] || JOBS="$(tail -n "$LAST" <<< "$JOBS")"
 if [ -z "$JOBS" ]; then
-  echo "no ${PREFIX}* jobs in the last $DAYS day(s)${ONLY:+ evaluating a student matching '$ONLY'} (sacct)"; exit 0
+  echo "no ${PREFIX}* jobs in the last $DAYS day(s)${JOB:+ with id $JOB}${ONLY:+ evaluating a student matching '$ONLY'} (sacct)"; exit 0
 fi
 
 declare -A RUNNING=()

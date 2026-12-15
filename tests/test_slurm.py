@@ -561,7 +561,8 @@ def test_eval_status(tmp_path):
                                                     f"{te} 1 evaluation(s) failed\n")
     bin_ = tmp_path / "fakebin"
     bin_.mkdir()
-    (bin_ / "sacct").write_text("#!/bin/bash\ncat <<'X'\n" + "".join(f"{j}|{n}|debug|{s}|{e}|{el}|00:30:00\n" for j, n, s, e, el, _ in jobs)
+    (bin_ / "sacct").write_text("#!/bin/bash\nj=''; while [ $# -gt 0 ]; do [ \"$1\" = -j ] && j=\"$2\"; shift; done\n"  # -j <id>: that job
+                                "awk -F'|' -v j=\"$j\" 'j == \"\" || $1 == j' <<'X'\n" + "".join(f"{j}|{n}|debug|{s}|{e}|{el}|00:30:00\n" for j, n, s, e, el, _ in jobs)
                                 + "199|ovlm-pack-grid-1-0|normal|COMPLETED|0:0|01:00:00|02:00:00\nX\n")
     (bin_ / "sacct").chmod(0o755)
     env = {**_env(tmp_path), "PATH": f"{bin_}:{_env(tmp_path)['PATH']}"}
@@ -589,3 +590,8 @@ def test_eval_status(tmp_path):
     s = status("--last", "1")
     assert "== job 205 ovlm-eval-grid-1-0" in s and s.count("== job ") == 1 and f"{P}L8_D384_x1-none_s0: no export" in s
     assert "no ovlm-eval-qat-* jobs in the last 2 day(s)" in status("--study", "qat")
+    s = status("--job", "204", "--lines", "1")  # one job (e.g. a running one, under watch): the last line of the benchmark it is on
+    assert s.count("== job ") == 1 and "== job 204 ovlm-eval-ptq-2-1: PENDING" in s and b not in s
+    assert "eval/lmms/textvqa_val: started, NO RESULT (a job evaluating it is queued or running)" in s
+    assert "       | error in textvqa_val\n" in s and "running textvqa_val" not in s
+    assert "no ovlm-eval-* jobs in the last 2 day(s) with id 999" in status("--job", "999")

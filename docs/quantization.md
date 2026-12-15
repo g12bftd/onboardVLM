@@ -399,6 +399,7 @@ own log (the error). The minutes per benchmark show whether a student fits one 3
 ```bash
 bash scripts/slurm/eval_status.sh --study ptq --days 1
 bash scripts/slurm/eval_status.sh --study ptq --only L12_D384_x1-none-w8a8ptq
+watch -n 30 bash scripts/slurm/eval_status.sh --job <id> --lines 1   # a running job: its benchmarks so far, and the progress of the current one
 ```
 
 **Many evaluations: short jobs on normal nodes.** `--per-node 1 --eval-time 01:00:00` gives one job per student: its
