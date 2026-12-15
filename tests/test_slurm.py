@@ -57,7 +57,7 @@ SEED0 = ["+experiment=lit/base", "teacher=gemma4_e2b", "input=full280", "objecti
 
 def _fake_slurm(tmp_path):
     """sbatch / squeue stand-ins: sbatch records '<id> <job name> <dependency> <args>' (and '<id> <every argument>' in
-    <log>.args); squeue lists every job as queued."""
+    <log>.args); squeue lists every job as queued ('<id> <name>', or '<id> <partition>' when asked for %P)."""
     bin_ = tmp_path / "fakebin"
     bin_.mkdir(exist_ok=True)
     log = tmp_path / "submitted"
@@ -66,14 +66,17 @@ n=$(( $(wc -l < {log} 2>/dev/null || echo 0) + 101 )); name=""; dep="-"; rest=()
 for a in "$@"; do case "$a" in --job-name=*) name="${{a#*=}}" ;; --dependency=*) dep="${{a#*=}}" ;; --[a-z]*=*) ;; *) rest+=("$a") ;; esac; done
 echo "$n $name $dep ${{rest[*]}}" >> {log}; echo "$n $*" >> {log}.args; echo "$n;cluster"
 """)
-    (bin_ / "squeue").write_text(f"#!/bin/bash\n[ -f {log} ] && awk '{{print $1, $2}}' {log}; exit 0\n")
+    (bin_ / "squeue").write_text(f"""#!/bin/bash
+if [[ "$*" == *%P* ]]; then [ -f {log}.args ] && sed -E 's/^([0-9]+) .*--partition=([^ ]+).*/\\1 \\2/; t; s/^([0-9]+) .*/\\1 normal/' {log}.args; exit 0; fi
+[ -f {log} ] && awk '{{print $1, $2}}' {log}; exit 0
+""")
     for f in bin_.iterdir():
         f.chmod(0o755)
     return bin_, log
 
 
-def _launch(tmp_path, *args, bin_=None):
-    env = {**_env(tmp_path), "ONBOARD_VLM_OUT": str(tmp_path / "out")}
+def _launch(tmp_path, *args, bin_=None, env_extra=None):
+    env = {**_env(tmp_path), "ONBOARD_VLM_OUT": str(tmp_path / "out"), **(env_extra or {})}
     if bin_:
         env["PATH"] = f"{bin_}:{env['PATH']}"
     return subprocess.run(["bash", os.path.join(ROOT, "scripts", "slurm", "submit_shrink_study.sh"), *args], capture_output=True, text=True, env=env)
@@ -389,14 +392,30 @@ def test_ptq_cost_model_and_packs():
 
 
 def test_debug_partition(tmp_path):
-    """--partition debug: PTQ (and training) jobs on debug, at most 30 minutes, 12 attempts each; --eval-partition: the
-    evaluations elsewhere with their own time limit. A width's students: one RTN process each, one per GPU, 4 per node job."""
+    """--partition debug: PTQ (and training) jobs on debug, at most 30 minutes, 2 attempts each by default; at most 2 jobs
+    per user there (CSCS' debug QOS), with those already queued: a submission needing more submits nothing.
+    --eval-partition: the evaluations elsewhere with their own time limit. A width's students: one RTN process each, one
+    per GPU, 4 per node job."""
     _seed0_run(tmp_path)
     bin_, log = _fake_slurm(tmp_path)
     sizes = "2x256,4x256,8x256,12x256,16x256"
-    r = _launch(tmp_path, "--account", "x", "--study", "ptq", "--sizes", sizes, "--seeds", "0", "--formats", "w8a8", "--methods", "rtn-clip",
-                "--partition", "debug", "--eval-partition", "normal", "--evals", "lmms", "--lmms-tasks", "six", "--", "allow_missing_sources=true",
-                bin_=bin_)
+    ptq = ("--account", "x", "--study", "ptq", "--seeds", "0", "--formats", "w8a8", "--methods", "rtn-clip", "--partition", "debug",
+           "--eval-partition", "normal", "--evals", "lmms", "--lmms-tasks", "six")
+    # 5 untrained sizes: 2 training and 2 PTQ jobs x 2 attempts on debug, more than its 2 jobs: nothing submitted
+    r = _launch(tmp_path, *ptq, "--sizes", sizes, "--", "allow_missing_sources=true", bin_=bin_)
+    assert r.returncode == 4 and "nothing submitted: the debug partition takes at most 2 jobs per user" in r.stderr and "needs 8" in r.stderr
+    assert not log.exists()
+    # the trained 8 x 384: 1 PTQ job x 2 attempts: submitted; then another one does not fit next to them
+    r = _launch(tmp_path, *ptq, "--sizes", "8x384", "--", "allow_missing_sources=true", bin_=bin_)
+    assert r.returncode == 0, r.stderr
+    jobs, attempts = _jobs(log)
+    assert [len(ids) for n, ids in attempts.items() if n.startswith(("ovlm-ptq", "ovlm-pack"))] == [2]
+    r = _launch(tmp_path, *ptq[:9], "mse-pct", *ptq[10:], "--sizes", "8x384", "--", "allow_missing_sources=true", bin_=bin_)
+    assert r.returncode == 4 and "needs 2" in r.stderr and "2 already there" in r.stderr, r.stderr
+    log.unlink()
+    (tmp_path / "submitted.args").unlink()
+    many = {"ONBOARD_VLM_DEBUG_MAX_JOBS": "1000"}  # the chains themselves, without the QOS limit
+    r = _launch(tmp_path, *ptq, "--sizes", sizes, "--retries", "12", "--", "allow_missing_sources=true", bin_=bin_, env_extra=many)
     assert r.returncode == 0, r.stderr
     jobs, attempts = _jobs(log)
     args = {int(ln.split(" ", 1)[0]): ln.split(" ", 1)[1] for ln in (tmp_path / "submitted.args").read_text().splitlines()}
@@ -418,7 +437,7 @@ def test_debug_partition(tmp_path):
     (tmp_path / "submitted.args").unlink()
     r = _launch(tmp_path, "--account", "x", "--study", "ptq", "--sizes", sizes, "--seeds", "0", "--formats", "w8a8", "--methods", "rtn-clip",
                 "--partition", "debug", "--per-node", "1", "--evals", "lmms", "--lmms-tasks", "six", "--", "allow_missing_sources=true",
-                bin_=bin_)
+                bin_=bin_, env_extra=many)
     assert r.returncode == 0, r.stderr
     jobs, attempts = _jobs(log)
     args = {int(ln.split(" ", 1)[0]): ln.split(" ", 1)[1] for ln in (tmp_path / "submitted.args").read_text().splitlines()}
@@ -432,11 +451,11 @@ def test_debug_partition(tmp_path):
     log.unlink()
     (tmp_path / "submitted.args").unlink()
     r = _launch(tmp_path, "--account", "x", "--study", "quant", "--sizes", "8x384", "--seeds", "0", "--partition", "debug", "--retries", "2",
-                "--evals", "lmms", "--lmms-tasks", "six", "--", "allow_missing_sources=true", bin_=bin_)
+                "--evals", "lmms", "--lmms-tasks", "six", "--", "allow_missing_sources=true", bin_=bin_, env_extra=many)
     assert r.returncode == 0, r.stderr
     lines = (tmp_path / "submitted.args").read_text().splitlines()
     assert lines and all("--partition=debug " in ln and "--time=00:30:00 " in ln for ln in lines)
     jobs, attempts = _jobs(log)
     assert all(len(ids) == 2 for ids in attempts.values()) and any(n.startswith("ovlm-check-quant") for n in attempts)
     r = _launch(tmp_path, "--study", "ptq_select", "--sizes", "4x256", "--partition", "debug", "--status")
-    assert r.returncode == 0 and "(00:30:00 on debug, 12 attempts, 4 GPU process(es), longest ~00:27:00)" in r.stderr
+    assert r.returncode == 0 and "(00:30:00 on debug, 2 attempts, 4 GPU process(es), longest ~00:27:00)" in r.stderr

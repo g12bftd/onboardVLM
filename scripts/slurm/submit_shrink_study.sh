@@ -80,13 +80,15 @@
 # --status (= --dry-run) prints, per run and evaluation, done / queued / to submit, and the counts.
 #
 # Partitions: --partition <p> for training and PTQ jobs, --eval-partition <p> for evaluation and measurement jobs
-# (default: --partition; neither given: the batch scripts' "normal"). On "debug" (CSCS Alps: 30-minute jobs) a job's
-# time limit is at most 00:30:00 (--time / --ptq-time / --eval-time default to it) and --retries defaults to 12: each
-# attempt continues the previous one (training from its last checkpoint, PTQ from its last finished export,
-# evaluation from its last finished benchmark), so a job needs as many attempts as half hours of work, and any single
-# PTQ export or benchmark must fit in one attempt. Evaluation jobs on debug run each suite benchmark over all 4 GPUs
-# (trajectory_eval.py --lmms_dp; the same scores as on one GPU), ~4x faster per benchmark (POPE: 6-8 minutes, measured;
-# ~4x that on one GPU). --per-node 1 then makes one job per student, a chain of one or two half-hour attempts.
+# (default: --partition; neither given: the batch scripts' "normal"). On "debug" (CSCS Alps: 30-minute jobs, at most 2
+# jobs per user, pending or running) a job's time limit is at most 00:30:00 (--time / --ptq-time / --eval-time default
+# to it) and --retries defaults to 2: each attempt continues the previous one (training from its last checkpoint, PTQ
+# from its last finished export, evaluation from its last finished benchmark), and any single PTQ export or benchmark
+# must fit in one attempt. A submission that would put more than 2 jobs on debug (attempts included, with those already
+# there) submits nothing (ONBOARD_VLM_DEBUG_MAX_JOBS sets the limit): debug suits one or two small jobs, e.g. one
+# student's evaluation. Evaluation jobs on debug run each suite benchmark over all 4 GPUs (trajectory_eval.py
+# --lmms_dp; the same scores as on one GPU), ~4x faster per benchmark (POPE: 6-8 minutes, measured; ~4x that on one
+# GPU). Many short jobs go to normal nodes instead: e.g. --per-node 1 --eval-time 01:00:00, one student per job.
 #
 # --teacher gemma4_e2b | gemma4_e4b: the LM-input space distilled into (in every run name); --eval-vlms e2b,e4b also
 # evaluates every student in the other VLM (E3 + general suite, in eval_vlm_<key>/); --only '<glob>' keeps the
@@ -94,6 +96,7 @@
 # finished evaluations are skipped, queued or running jobs of the same name are reused. Overrides after `--` go to
 # every training run (e.g. -- allow_missing_sources=true). --list prints "<run name>|<overrides>" per configuration.
 set -euo pipefail
+ARGS0=("$@")  # as given: the debug pre-flight check runs this script again with --status
 [ -n "${ONBOARD_VLM_OUT:-}" ] || source "$(cd "$(dirname "$0")/.." && pwd)/paths.sh" >/dev/null  # the paths, unless already sourced
 ACCOUNT="" STUDY="" SEEDS="" TIME="24:00:00" EVAL_TIME="24:00:00" DRY="" LIST="" TEACHER_CFG="gemma4_e2b"
 PARTITION="" EVAL_PARTITION="" GIVEN=" "  # GIVEN: the options given (debug defaults apply to the others)
@@ -150,11 +153,12 @@ done
 [ -n "$ACCOUNT" ] || [ -n "$DRY" ] || { echo "--account <project> is required" >&2; exit 2; }
 EVAL_PARTITION="${EVAL_PARTITION:-$PARTITION}"
 DEBUG_TIME="00:30:00"  # the debug partition's time limit
+DEBUG_MAX_JOBS="${ONBOARD_VLM_DEBUG_MAX_JOBS:-2}"  # its QOS: at most 2 jobs per user, pending or running (MaxSubmitJobsPerUser)
 given() { [[ "$GIVEN" == *" $1 "* ]]; }
 if [ "$PARTITION" = debug ]; then given time || TIME="$DEBUG_TIME"; given ptq-time || PTQ_TIME="$DEBUG_TIME"; fi
 if [ "$EVAL_PARTITION" = debug ]; then given eval-time || EVAL_TIME="$DEBUG_TIME"; fi
 LMMS_DP=(); [ "$EVAL_PARTITION" != debug ] || LMMS_DP=(--lmms_dp)  # debug: each suite benchmark over all 4 GPUs, to fit 30 minutes
-if [ "$PARTITION" = debug ] || [ "$EVAL_PARTITION" = debug ]; then given retries || RETRIES=12; fi
+if [ "$PARTITION" = debug ] || [ "$EVAL_PARTITION" = debug ]; then given retries || RETRIES=2; fi
 case "$LIT_INIT" in teacher|random) ;; *) echo "--init teacher | random" >&2; exit 2 ;; esac
 [ -n "$SEEDS" ] || case "$STUDY" in zo_lr|ptq_select|qat) SEEDS="0" ;; *) SEEDS="0,1,2" ;; esac  # selection studies, QAT: one seed
 [ -n "$SIZES" ] || case "$STUDY" in zo) SIZES="12x512 8x384 4x256" ;; zo_lr) SIZES="8x384" ;; qat|loop) SIZES="12x384 16x384 12x512 16x512" ;;
@@ -169,6 +173,18 @@ export ONBOARD_VLM_CODE="$CODE"
 JOB="$CODE/scripts/slurm/run.sbatch"
 OUT="$ONBOARD_VLM_OUT"
 ME="${USER:-$(id -un)}"
+if [ -z "$DRY" ] && { [ "$PARTITION" = debug ] || [ "$EVAL_PARTITION" = debug ]; }; then
+  # debug takes at most $DEBUG_MAX_JOBS jobs per user, pending or running: count what this submission would put there
+  # (its dry run) and what is there already, and submit nothing if that is more (a chain cut short would be worse)
+  NEW="$( (bash "$0" --status "${ARGS0[@]}" 2>&1 >/dev/null || true) | sed -n 's/^  submit   .* on debug, \([0-9][0-9]*\) attempts.*$/\1/p' | awk '{ n += $1 } END { print n + 0 }')"
+  HAVE="$( (squeue -u "$ME" -h -o '%i %P' 2>/dev/null || true) | awk '$2 == "debug"' | wc -l)"
+  if [ $(( NEW + HAVE )) -gt "$DEBUG_MAX_JOBS" ]; then
+    echo "nothing submitted: the debug partition takes at most $DEBUG_MAX_JOBS jobs per user, pending or running, and this needs $NEW" \
+      "(attempts included; $HAVE already there). Use normal nodes with short jobs (e.g. evaluations: --eval-partition normal" \
+      "--per-node 1 --eval-time 01:00:00), or fewer jobs on debug (--retries, --sizes, --only)" >&2
+    exit 4
+  fi
+fi
 if [ -z "${CONDA_BASE:-}" ] && [ -n "${CONDA_EXE:-}" ]; then CONDA_BASE="$(cd "$(dirname "$CONDA_EXE")/.." && pwd)"; fi
 export CONDA_BASE="${CONDA_BASE:-$ONBOARD_VLM_ROOT/miniforge3}" ONBOARD_VLM_ENV="${ONBOARD_VLM_ENV:-onboardvlm}"
 # the launcher's own Python (dry runs, task sets, the recipe guard): the env's, else python3 on PATH, checked once

@@ -354,27 +354,27 @@ qronos). Each PTQ run quantizes its source's end-of-training export
 once. `--study ptq` on seed 0 finds `--study ptq_select`'s PTQ runs of the chosen methods (the same names) done, and
 only evaluates them.
 
-**On 30-minute debug nodes**, one hidden width at a time. `--partition debug` puts the PTQ jobs on debug, at most
-00:30:00 each with 12 attempts (`--retries`). Each attempt continues from the finished exports, so a job needs about
-as many attempts as half hours of work. A single export longer than 30 minutes never finishes there; the launcher
-warns about it. By the estimates above, at the grid's depths that is Qronos with quantized activations from 8 layers,
-Qronos without them and GPTQ with them from 12 layers, and GPTQ without them at 16 layers.
+**Debug nodes** (CSCS Alps: 30-minute jobs, **at most 2 jobs per user, pending or running**). `--partition debug`
+puts training and PTQ jobs there and `--eval-partition debug` the evaluations, at most 00:30:00 each, 2 attempts by
+default (`--retries`). Each attempt continues from the finished exports or benchmarks, but a single PTQ export or
+benchmark longer than 30 minutes never finishes there (the launcher warns about PTQ exports). By the estimates above,
+at the grid's depths that is Qronos with quantized activations from 8 layers, Qronos without them and GPTQ with them
+from 12 layers, and GPTQ without them at 16 layers. A submission that would put more than 2 jobs on debug, attempts
+and jobs already there included, submits nothing and says how many it needs (`ONBOARD_VLM_DEBUG_MAX_JOBS` sets the
+limit). Debug therefore suits one or two small jobs, e.g. one student's evaluation (`--only`, `--per-node 1`). An
+evaluation job there runs each suite benchmark over all 4 GPUs (`trajectory_eval.py --lmms_dp`: one process per GPU,
+each on a share of the questions, the scores of a single-process run), about 4x faster per benchmark: POPE 6-8
+minutes, CV-Bench 2D 7 and 3D 1.4 (measured that way); on one GPU, POPE takes up to ~30 minutes.
 
-Evaluations fit on debug too. There, an evaluation job runs each suite benchmark over all 4 GPUs (`trajectory_eval.py
---lmms_dp`: one process per GPU, each on a share of the questions, the scores of a single-process run), about 4x faster
-per benchmark: POPE 6-8 minutes, CV-Bench 2D 7 and 3D 1.4 (measured that way). On one GPU, POPE would take about four
-times as long, up to ~30 minutes, which may not fit an attempt. `--per-node 1` makes one job per student: its six
-benchmarks take a chain of one or two half-hour attempts, each continuing from the finished benchmarks.
-`--eval-partition normal` keeps the evaluations on normal nodes instead (one benchmark per GPU, four students per
-job: 1-2 hours a job).
+**Many evaluations: short jobs on normal nodes.** `--per-node 1 --eval-time 01:00:00` gives one job per student: its
+six benchmarks spread over the node's 4 GPUs, one per GPU (as the floating-point students were evaluated). That is
+~30-40 minutes, estimated from the measured 1-2 hours of a job of four students; POPE, the longest, takes up to ~30
+on one GPU. A short job starts sooner in a busy queue.
 
 ```bash
 S="bash scripts/slurm/submit_shrink_study.sh --account <project>"
-$S --study ptq_select --sizes 2x256,4x256,8x256,12x256,16x256 --partition debug --status -- allow_missing_sources=true   # check first: nothing to train
-$S --study ptq_select --sizes 2x256,4x256,8x256,12x256,16x256 --partition debug -- allow_missing_sources=true
-$S --study ptq_select --sizes 2x384,4x384,8x384,12x384,16x384 --partition debug -- allow_missing_sources=true
-$S --study ptq_select --sizes 2x512,4x512,8x512,12x512,16x512 --partition debug --retries 20 -- allow_missing_sources=true
-$S --study ptq_select --sizes 2x768,4x768,8x768,12x768,16x768 -- allow_missing_sources=true          # normal nodes: a 768-wide GPTQ / Qronos export may not fit in 30 minutes
+$S --study ptq_select --sizes grid --status -- allow_missing_sources=true   # check first: nothing to train
+$S --study ptq_select --sizes grid -- allow_missing_sources=true
 python scripts/check_study.py --study ptq_select --sizes grid --seeds 0
-$S --study ptq --sizes 2x256,4x256,8x256,12x256,16x256 --formats w8a8 --methods <chosen> --partition debug --per-node 1 --evals e1,lmms --lmms-tasks six -- allow_missing_sources=true
+$S --study ptq --sizes grid --seeds 0 --formats w8a8 --methods <chosen> --evals lmms --lmms-tasks six --per-node 1 --eval-time 01:00:00 -- allow_missing_sources=true
 ```
