@@ -114,8 +114,9 @@ python scripts/raw_scores.py                          # the table; <root>/tables
 ```
 
 * **Partitions.** `--partition` (training and PTQ jobs) and `--eval-partition` (evaluations; default `--partition`).
-  The default is the batch scripts' `normal`. On `debug` the time limits are at most 30 minutes and `--retries`
-  defaults to 12 (docs/quantization.md, section 9).
+  The default is the batch scripts' `normal`. On `debug` the time limits are at most 30 minutes, `--retries`
+  defaults to 12, and evaluation jobs run each suite benchmark over all 4 GPUs (`--lmms_dp`) so that one fits in an
+  attempt (docs/quantization.md, section 9).
 * **Time limits.** Every job is a chain of `--retries` attempts (default 3): attempt k starts only if attempts
   1..k-1 did not succeed (`--dependency=afternotok`, `--kill-on-invalid-dep=yes`). `run_pack.sbatch` skips
   trained runs (`students/<run>/student.safetensors`) and resumes the others from their newest checkpoint

@@ -412,6 +412,22 @@ def test_debug_partition(tmp_path):
         for i in ids:
             assert f"--partition={part} " in args[i] and (t is None or f"--time={t} " in args[i]), (n, args[i])
     assert any(n.startswith("ovlm-eval-ptq") for n in attempts)
+    assert not any("--lmms_dp" in a for a in args.values())  # normal nodes: one benchmark per GPU
+    # evaluations on debug: each suite benchmark over all 4 GPUs (to fit 30 minutes); --per-node 1: one student per job
+    log.unlink()
+    (tmp_path / "submitted.args").unlink()
+    r = _launch(tmp_path, "--account", "x", "--study", "ptq", "--sizes", sizes, "--seeds", "0", "--formats", "w8a8", "--methods", "rtn-clip",
+                "--partition", "debug", "--per-node", "1", "--evals", "lmms", "--lmms-tasks", "six", "--", "allow_missing_sources=true",
+                bin_=bin_)
+    assert r.returncode == 0, r.stderr
+    jobs, attempts = _jobs(log)
+    args = {int(ln.split(" ", 1)[0]): ln.split(" ", 1)[1] for ln in (tmp_path / "submitted.args").read_text().splitlines()}
+    evals = sorted(n for n in attempts if n.startswith("ovlm-eval-ptq"))
+    assert len(evals) == 10  # one per student: the 5 PTQ runs and their 5 sources (no benchmark results yet here)
+    for n in evals:
+        for i in attempts[n]:
+            assert "--partition=debug " in args[i] and "--time=00:30:00 " in args[i] and " --lmms_dp " in f"{args[i]} ", args[i]
+            assert sum(f"{P}L" in w for w in args[i].split()) == 1, args[i]
     # every job on debug: the times are capped at 30 minutes, also the fixed ones (Google's W8A8 teacher check: 1 hour)
     log.unlink()
     (tmp_path / "submitted.args").unlink()

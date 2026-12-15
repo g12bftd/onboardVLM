@@ -84,7 +84,9 @@
 # time limit is at most 00:30:00 (--time / --ptq-time / --eval-time default to it) and --retries defaults to 12: each
 # attempt continues the previous one (training from its last checkpoint, PTQ from its last finished export,
 # evaluation from its last finished benchmark), so a job needs as many attempts as half hours of work, and any single
-# PTQ export or benchmark must fit in one attempt.
+# PTQ export or benchmark must fit in one attempt. Evaluation jobs on debug run each suite benchmark over all 4 GPUs
+# (trajectory_eval.py --lmms_dp; the same scores as on one GPU), ~4x faster per benchmark (POPE: 6-8 minutes, measured;
+# ~4x that on one GPU). --per-node 1 then makes one job per student, a chain of one or two half-hour attempts.
 #
 # --teacher gemma4_e2b | gemma4_e4b: the LM-input space distilled into (in every run name); --eval-vlms e2b,e4b also
 # evaluates every student in the other VLM (E3 + general suite, in eval_vlm_<key>/); --only '<glob>' keeps the
@@ -151,6 +153,7 @@ DEBUG_TIME="00:30:00"  # the debug partition's time limit
 given() { [[ "$GIVEN" == *" $1 "* ]]; }
 if [ "$PARTITION" = debug ]; then given time || TIME="$DEBUG_TIME"; given ptq-time || PTQ_TIME="$DEBUG_TIME"; fi
 if [ "$EVAL_PARTITION" = debug ]; then given eval-time || EVAL_TIME="$DEBUG_TIME"; fi
+LMMS_DP=(); [ "$EVAL_PARTITION" != debug ] || LMMS_DP=(--lmms_dp)  # debug: each suite benchmark over all 4 GPUs, to fit 30 minutes
 if [ "$PARTITION" = debug ] || [ "$EVAL_PARTITION" = debug ]; then given retries || RETRIES=12; fi
 case "$LIT_INIT" in teacher|random) ;; *) echo "--init teacher | random" >&2; exit 2 ;; esac
 [ -n "$SEEDS" ] || case "$STUDY" in zo_lr|ptq_select|qat) SEEDS="0" ;; *) SEEDS="0,1,2" ;; esac  # selection studies, QAT: one seed
@@ -514,7 +517,7 @@ fi
 
 for v in "${!VLMS[@]}"; do  # teacher references (and the blind floor of the suite) in every VLM
   [ "$STUDY" != ptq_select ] || break  # nothing evaluated on benchmarks
-  TD="$(tdir "$v")"; TA=(--run_dir "$TD" --teacher --teacher_config "$v" --evals "$EVALS")
+  TD="$(tdir "$v")"; TA=(--run_dir "$TD" --teacher --teacher_config "$v" --evals "$EVALS" "${LMMS_DP[@]}")
   [ -z "$LMMS_TASKS" ] || TA+=(--lmms_tasks "$LMMS_TASKS")
   if [ "$(evals_left "${TA[@]}" | awk -v d="$TD" '$1 == d { print $2 }')" = 0 ]; then
     echo "  done     teacher reference ($TD)" >&2
@@ -619,7 +622,7 @@ for c in "${CONFIGS[@]}"; do
         VA=(--vlm_id "$(vlm_of "$v")" --eval_tag "vlm_$(key_of "$v")"); fi
       [ -n "$ST" ] || EV="$(echo ",$EV," | sed 's/,lmms,/,/; s/^,//; s/,$//')"
       [ -n "$EV" ] || continue
-      ARGS=(--teacher_config "$RT" --evals "$EV" --lmms_steps "${ST:-last}" "${VA[@]}")
+      ARGS=(--teacher_config "$RT" --evals "$EV" --lmms_steps "${ST:-last}" "${VA[@]}" "${LMMS_DP[@]}")
       [ -z "$LMMS_TASKS" ] || ARGS+=(--lmms_tasks "$LMMS_TASKS")
       q="${EVQ[$RUN|$v]:-${QUEUED[$OLD]:-}}"
       if [ -n "$q" ]; then

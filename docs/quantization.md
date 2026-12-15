@@ -358,8 +358,15 @@ only evaluates them.
 00:30:00 each with 12 attempts (`--retries`). Each attempt continues from the finished exports, so a job needs about
 as many attempts as half hours of work. A single export longer than 30 minutes never finishes there; the launcher
 warns about it. By the estimates above, at the grid's depths that is Qronos with quantized activations from 8 layers,
-Qronos without them and GPTQ with them from 12 layers, and GPTQ without them at 16 layers. `--eval-partition normal`
-keeps the benchmark evaluations, whose single benchmarks take longer than 30 minutes, on normal nodes.
+Qronos without them and GPTQ with them from 12 layers, and GPTQ without them at 16 layers.
+
+Evaluations fit on debug too. There, an evaluation job runs each suite benchmark over all 4 GPUs (`trajectory_eval.py
+--lmms_dp`: one process per GPU, each on a share of the questions, the scores of a single-process run), about 4x faster
+per benchmark: POPE 6-8 minutes, CV-Bench 2D 7 and 3D 1.4 (measured that way). On one GPU, POPE would take about four
+times as long, up to ~30 minutes, which may not fit an attempt. `--per-node 1` makes one job per student: its six
+benchmarks take a chain of one or two half-hour attempts, each continuing from the finished benchmarks.
+`--eval-partition normal` keeps the evaluations on normal nodes instead (one benchmark per GPU, four students per
+job: 1-2 hours a job).
 
 ```bash
 S="bash scripts/slurm/submit_shrink_study.sh --account <project>"
@@ -369,5 +376,5 @@ $S --study ptq_select --sizes 2x384,4x384,8x384,12x384,16x384 --partition debug 
 $S --study ptq_select --sizes 2x512,4x512,8x512,12x512,16x512 --partition debug --retries 20 -- allow_missing_sources=true
 $S --study ptq_select --sizes 2x768,4x768,8x768,12x768,16x768 -- allow_missing_sources=true          # normal nodes: a 768-wide GPTQ / Qronos export may not fit in 30 minutes
 python scripts/check_study.py --study ptq_select --sizes grid --seeds 0
-$S --study ptq --sizes 2x256,4x256,8x256,12x256,16x256 --formats w8a8 --methods <chosen> --partition debug --eval-partition normal --evals e1,lmms --lmms-tasks six -- allow_missing_sources=true
+$S --study ptq --sizes 2x256,4x256,8x256,12x256,16x256 --formats w8a8 --methods <chosen> --partition debug --per-node 1 --evals e1,lmms --lmms-tasks six -- allow_missing_sources=true
 ```
