@@ -2,6 +2,8 @@
 # Evaluations on the debug partition, which takes at most 2 jobs per user (pending or running; CSCS' debug QOS): this
 # keeps feeding it, one student per 30-minute job (each suite benchmark over the node's 4 GPUs, --lmms_dp), until every
 # evaluation of the study is done. It runs on a login node; --background detaches it (it survives logging out).
+# The six suite benchmarks take ~35 minutes that way: give it three at a time (--lmms-tasks chartqa,textvqa_val,cv_bench_3d,
+# then pope,vizwiz_vqa_val,cv_bench_2d; docs/quantization.md, section 9).
 #
 #   bash scripts/slurm/debug_evals.sh --background --account <project> --study ptq --sizes ... [launcher options] -- <overrides>
 #

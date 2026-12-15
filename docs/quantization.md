@@ -363,7 +363,19 @@ from 12 layers, and GPTQ without them at 16 layers. A submission that would put 
 and jobs already there included, submits nothing and says how many it needs (`ONBOARD_VLM_DEBUG_MAX_JOBS` sets the
 limit). An evaluation job there runs each suite benchmark over all 4 GPUs (`trajectory_eval.py --lmms_dp`: one
 process per GPU, each on a share of the questions, the scores of a single-process run), about 4x faster per
-benchmark: POPE 6-8 minutes, CV-Bench 2D 7 and 3D 1.4 (measured that way); on one GPU, POPE takes up to ~30 minutes.
+benchmark; on one GPU, POPE takes up to ~30 minutes. Measured that way on GPTQ students (12x384, W8A8 and W4A8), in
+minutes: ChartQA 9.4-10.0, TextVQA 7.3-8.0, POPE 7.3, CV-Bench 2D 1.8 and 3D 1.5-1.7, VizWiz ~6 (from its progress
+when the job was cut off); floating-point students: POPE 6-8, CV-Bench 3D 1.4. The quantized tower costs nothing
+measurable next to the language model's generation. The six benchmarks take ~35 minutes: more than a debug job, so
+each student takes two jobs of three, ~20 and ~16 minutes:
+
+```bash
+--lmms-tasks chartqa,textvqa_val,cv_bench_3d     # job 1
+--lmms-tasks pope,vizwiz_vqa_val,cv_bench_2d     # job 2
+```
+
+A job of the second group for a student is not submitted while one of the first is queued (queued evaluations are
+tracked per student): submit the same group for two students at a time.
 
 **Many evaluations on debug: `scripts/slurm/debug_evals.sh`.** It takes the launcher's options and keeps debug fed
 from a login node: every 5 minutes, it submits the evaluations still to run, one student per 30-minute job
@@ -371,10 +383,10 @@ from a login node: every 5 minutes, it submits the evaluations still to run, one
 benchmarks and is submitted again for the rest, at most `--tries` (4) jobs. Students waiting for a job elsewhere
 (e.g. their PTQ on normal nodes, whose single exports may exceed 30 minutes) are submitted once it has finished. It
 stops when every evaluation is done. `--background` detaches it (it survives logging out) and prints its log and
-process id.
+process id. Run it once per group of benchmarks (above), the second once the first has stopped.
 
 ```bash
-bash scripts/slurm/debug_evals.sh --background --account <project> --study ptq --sizes 12x384,16x384 --seeds 0 --formats w8a8,w4,w2 --methods gptq-pct --evals lmms --lmms-tasks six -- allow_missing_sources=true
+bash scripts/slurm/debug_evals.sh --background --account <project> --study ptq --sizes 12x384,16x384 --seeds 0 --formats w8a8,w4,w2 --methods gptq-pct --evals lmms --lmms-tasks chartqa,textvqa_val,cv_bench_3d -- allow_missing_sources=true
 ```
 
 **What happened to the evaluation jobs: `scripts/slurm/eval_status.sh`.** The launcher's `--status` says only whether
