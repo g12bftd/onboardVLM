@@ -111,6 +111,7 @@ $S --study grid --init random  --seeds 0,1,2 --evals lmms --lmms-steps first,las
 $S --study grid --init random  --seeds 0,1,2 --evals lmms --lmms-steps first,last --lmms-tasks six --status -- allow_missing_sources=true
 python scripts/check_study.py                         # PASS / FAIL per check, exit 1 on a FAIL
 python scripts/raw_scores.py                          # the table; <root>/tables/raw_scores.csv
+python scripts/raw_scores.py --models 12x384,16x512 --init teacher --final   # those students' final rows, every precision
 ```
 
 * **Partitions.** `--partition` (training and PTQ jobs) and `--eval-partition` (evaluations; default `--partition`).
@@ -119,7 +120,9 @@ python scripts/raw_scores.py                          # the table; <root>/tables
   attempt. Debug takes at most 2 jobs per user, pending or running: a submission that would put more there submits
   nothing. `scripts/slurm/debug_evals.sh` feeds many evaluations to debug, two at a time, from a login node
   (docs/quantization.md, section 9). `scripts/slurm/eval_status.sh` shows what happened to evaluation jobs: state,
-  run time, per-benchmark result lines, the errors, and which benchmarks each student has a result for.
+  run time, per-benchmark result lines, the errors, and which benchmarks each student has a result for;
+  `scripts/slurm/ptq_status.sh` the same for PTQ jobs: per GPU process one line per export written, and which PTQ runs
+  are complete.
 * **Time limits.** Every job is a chain of `--retries` attempts (default 3): attempt k starts only if attempts
   1..k-1 did not succeed (`--dependency=afternotok`, `--kill-on-invalid-dep=yes`). `run_pack.sbatch` skips
   trained runs (`students/<run>/student.safetensors`) and resumes the others from their newest checkpoint

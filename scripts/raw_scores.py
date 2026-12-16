@@ -29,6 +29,7 @@ screen, bytes in the CSV.
 
     python scripts/raw_scores.py                  # $ONBOARD_VLM_OUT (scripts/paths.sh, sourced or not); writes <root>/tables/raw_scores.csv
     python scripts/raw_scores.py --tasks six --prefix lit_e2b_it_full280_mse_mx0.0_
+    python scripts/raw_scores.py --models 12x384,16x384,12x512,16x512 --init teacher --final   # those students' final rows, every precision
 """
 
 from __future__ import annotations
@@ -84,6 +85,11 @@ def main() -> None:
     p.add_argument("--csv", default=None, help="default: <root>/tables/raw_scores.csv")
     p.add_argument("--memory_budget", type=int, default=280, help="token budget of the peak-memory columns (worst-case image)")
     p.add_argument("--memory_attention", default="unfused", choices=("unfused", "per_head", "fused"), help="attention of the memory columns")
+    p.add_argument("--models", default=None, help="only these students, comma-separated, as the model column names them (e.g. "
+                   "12x384,16x512 or '16x512 loop4'; every precision and seed of each); the reference rows are always shown")
+    p.add_argument("--init", default="all", choices=("all", "teacher", "random"), help="only the students of this initialisation")
+    p.add_argument("--final", action="store_true", help="only each student's final snapshot: the end of its training, or of its "
+                   "PTQ / QAT (no step 0, no intermediate step)")
     a = p.parse_args()
     tasks = task_list(a.tasks)
     out_root = a.root or project_env()["ONBOARD_VLM_OUT"]
@@ -146,6 +152,17 @@ def main() -> None:
                 rows.append(row(2, f"{L}x{D}" + (f" loop{arch[2]}" if loop else "") + ("" if float(lr) == 0.001 or zo == "-ridge" else f" lr{lr}"), sc,
                                 "random" if rand else "teacher",
                                 tq, sq, snap, seed, METHODS[zo], pm or ""))
+
+    if a.models:  # the selections apply to the student rows (group 2) only
+        want = [m.strip() for m in a.models.split(",") if m.strip()]
+        absent = [m for m in want if not any(r["g"] == 2 and r["model"] == m for r in rows)]
+        if absent:
+            print(f"[raw_scores] --models: no evaluated student named {absent} (the model column's names, e.g. 12x384)", file=sys.stderr)
+        rows = [r for r in rows if r["g"] != 2 or r["model"] in want]
+    if a.init != "all":
+        rows = [r for r in rows if r["g"] != 2 or r["init"] == a.init]
+    if a.final:
+        rows = [r for r in rows if r["g"] != 2 or r["snap"] == "final"]
 
     def size(model: str) -> tuple[int, int, int]:
         """The architecture of a row: (layers, width, distinct layers)."""

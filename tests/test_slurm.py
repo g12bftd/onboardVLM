@@ -595,3 +595,66 @@ def test_eval_status(tmp_path):
     assert "eval/lmms/textvqa_val: started, NO RESULT (a job evaluating it is queued or running)" in s
     assert "       | error in textvqa_val\n" in s and "running textvqa_val" not in s
     assert "no ovlm-eval-* jobs in the last 2 day(s) with id 999" in status("--job", "999")
+
+
+def test_ptq_status(tmp_path):
+    """scripts/slurm/ptq_status.sh: per PTQ job (every attempt) its state, run time and GPU processes with the lines
+    scripts/ptq.py wrote (one per export); for a running job how long ago each log was written and a last line that is
+    not one of them; for a job that did not complete the end of its log and of its processes' logs; then each PTQ run
+    of the jobs: complete (students/<run>) or not, with its exports so far."""
+    out, logs = tmp_path / "out", tmp_path / "logs"
+    (logs / "packs").mkdir(parents=True)
+    src = f"{P}L16_D384_x1-none_s0"
+    w2a8, w4 = f"{P}L16_D384_x1-none-w2a8ptq-gptq-pct_s0", f"{P}L16_D384_x1-none-w4ptq-gptq_s0"
+    name = "ovlm-ptq-ptq-261216-1-0"
+    (logs / "packs" / f"{name}.txt").write_text(
+        f"p-w2a8 scripts/ptq.py --runs {src} --plan w2a8:gptq-pct --calib_images 512 --calib_seed 0\n"
+        f"p-w4 scripts/ptq.py --runs {src} --plan w4:gptq --calib_images 512 --calib_seed 0\n")
+    (logs / "packs" / f"{name}.runs").write_text(f"{w2a8}\n{w4}\n")
+    for run, done in ((w2a8, False), (w4, True)):
+        (out / "trajectories" / run / "step_00000010").mkdir(parents=True)
+        if done:
+            (out / "trajectories" / run / "step_00000010" / "student.safetensors").write_bytes(b"x")
+            (out / "students" / run).mkdir(parents=True)
+            (out / "students" / run / "student.safetensors").write_bytes(b"x")
+    ptq = "[ptq] calibration: 512 training images (abc), budgets [280], on cuda; 1 run(s) x "
+    (logs / f"p-w2a8-301.out").write_text(f"{ptq}w2a8 gptq-pct\nslurmstepd: error: *** STEP CANCELLED DUE TO TIME LIMIT ***\n")
+    (logs / f"p-w4-301.out").write_text(f"{ptq}w4 gptq\n[ptq] trajectories/{src}/step_00000010 -> trajectories/{w4}/step_00000010 "
+                                        "(2150 s; export check: relative MSE 1.0e-08, 99.90% identical)\n")
+    (logs / f"{name}-301.out").write_text("  GPU 0: p-w2a8\n  GPU 1: p-w4\n  done   p-w4\n"
+                                          "slurmstepd: error: *** JOB 301 ON nid001 CANCELLED AT 2026-12-16T16:32:02 DUE TO TIME LIMIT ***\n")
+    (logs / f"p-w2a8-302.out").write_text(f"{ptq}w2a8 gptq-pct\nTraceback (most recent call last): CUDA out of memory\n")
+    (logs / f"p-w4-302.out").write_text(f"{ptq}w4 gptq\n[ptq] {w4}: 1 trajectory export(s) + final (1 already done)\n")
+    (logs / f"{name}-302.out").write_text("  GPU 0: p-w2a8\n")
+    jobs = [("301", name, "TIMEOUT", "0:0", "02:00:07", "02:00:00"), ("302", name, "RUNNING", "0:0", "00:10:00", "04:00:00"),
+            ("303", name, "PENDING", "0:0", "00:00:00", "06:00:00"), ("304", "ovlm-eval-ptq-1-0", "COMPLETED", "0:0", "00:20:00", "00:30:00")]
+    bin_ = tmp_path / "fakebin"
+    bin_.mkdir()
+    (bin_ / "sacct").write_text("#!/bin/bash\nj=''; while [ $# -gt 0 ]; do [ \"$1\" = -j ] && j=\"$2\"; shift; done\n"
+                                "awk -F'|' -v j=\"$j\" 'j == \"\" || $1 == j' <<'X'\n"
+                                + "".join(f"{j}|{n}|normal|{s}|{e}|{el}|{tl}\n" for j, n, s, e, el, tl in jobs) + "X\n")
+    (bin_ / "sacct").chmod(0o755)
+    env = {**_env(tmp_path), "PATH": f"{bin_}:{_env(tmp_path)['PATH']}"}
+
+    def status(*args):
+        r = subprocess.run(["bash", os.path.join(ROOT, "scripts", "slurm", "ptq_status.sh"), *args], capture_output=True, text=True, env=env)
+        assert r.returncode == 0, r.stdout + r.stderr
+        return r.stdout
+
+    s = status()
+    assert "ovlm-eval" not in s and s.count("== job ") == 3
+    assert f"== job 301 {name}: TIMEOUT (exit 0:0), ran 02:00:07 of 02:00:00 on normal" in s
+    assert f"   process p-w2a8: {src} -> w2a8:gptq-pct\n     {ptq}w2a8 gptq-pct\n     end of {logs}/p-w2a8-301.out:" in s
+    assert f"     [ptq] trajectories/{src}/step_00000010 -> trajectories/{w4}/step_00000010 (2150 s;" in s
+    assert "   | slurmstepd: error: *** JOB 301 ON nid001 CANCELLED" in s and "     | slurmstepd: error: *** STEP CANCELLED" in s
+    running = s.split(f"== job 302 {name}: RUNNING (exit 0:0), ran 00:10:00 of 04:00:00 on normal")[1].split("== job 303")[0]
+    assert "     (log last written 0 min ago)\n     last line: Traceback (most recent call last): CUDA out of memory" in running
+    assert f"     [ptq] {w4}: 1 trajectory export(s) + final (1 already done)\n     (log last written 0 min ago)\n" in running
+    assert "end of" not in running  # a running job: no log tails
+    assert f"== job 303 {name}: PENDING" in s and "it never started" not in s
+    assert f"   not complete  {w2a8} (0 export(s) so far)" in s and f"   complete      {w4} (1 export(s))" in s
+    s = status("--job", "302")
+    assert s.count("== job ") == 1 and "== job 302 " in s and "TIME LIMIT" not in s
+    assert s.count("== job ") == 1 == status("--last", "1").count("== job 303 ")
+    assert "no ovlm-ptq-qat-* jobs in the last 2 day(s)" in status("--study", "qat")
+    assert "no ovlm-ptq-* jobs in the last 2 day(s) with id 999" in status("--job", "999")

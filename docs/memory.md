@@ -305,4 +305,5 @@ of a small quantized student: for 2×256 W2A8 it is 10.0 of 11.1 MiB.
 python scripts/memory_table.py   # all 20 sizes x 16 precisions x 3 attentions at 280 tokens -> $ONBOARD_VLM_OUT/tables/memory_model.{json,csv,md}
 python scripts/memory_table.py --depths 4 --widths 256 --precisions w8a8 --attention unfused --ops --out /tmp/m   # the per-operation table
 python scripts/raw_scores.py     # the results table with the peak and resident columns (--memory_budget, --memory_attention)
+python scripts/raw_scores.py --models 12x384,16x384,12x512,16x512 --init teacher --final --memory_attention fused
 ```

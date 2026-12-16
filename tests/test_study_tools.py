@@ -428,3 +428,25 @@ def test_raw_scores_and_plots_name_qat_and_loop_runs(tmp_path):
     q, lp, fp = (ps.name_fields(f"{P}L12_D384_{x}") for x in ("x1-none-w4a8qat", "x6-none-loop", "x1-none"))
     assert q["sprec"] == "w4a8 QAT" and (q["L"], q["D"]) == (fp["L"], fp["D"]) == (lp["L"], lp["D"])
     assert lp["block"] == 2 and fp["block"] == 12 and "looped: 2 layers x 6" in lp["loop"] and fp["loop"] == "" and lp["sprec"] == fp["sprec"]
+
+
+def test_raw_scores_selections(tmp_path):
+    """--models / --init / --final select student rows (references always shown); an unknown model name is reported."""
+    import csv
+
+    out = study(tmp_path)
+
+    def table(*args):
+        r = subprocess.run([sys.executable, os.path.join(ROOT, "scripts", "raw_scores.py"), "--root", str(out), *args], capture_output=True,
+                           text=True, check=True)
+        return r, [(x["model"], x["init"], x["snapshot"], x["seed"]) for x in csv.DictReader(open(out / "tables" / "raw_scores.csv"))]
+
+    refs = [("teacher", "", "", ""), ("teacher (lmms-eval gemma4)", "", "", ""), ("blind (grey images)", "", "", ""), ("always 'yes'", "", "", "")]
+    _, rows = table()
+    assert len(rows) == 4 + 7  # teacher init: step 0 (seed 0) + final x 2; random: (step 0 + final) x 2
+    _, rows = table("--models", "16x768", "--init", "teacher", "--final")
+    assert rows == refs + [("16x768", "teacher", "final", "0"), ("16x768", "teacher", "final", "1")]
+    _, rows = table("--init", "random")
+    assert rows[4:] == [("16x768", "random", s, x) for s in ("step 0", "final") for x in ("0", "1")]
+    r, rows = table("--models", "12x384,16x768", "--final")
+    assert len(rows) == 4 + 4 and "--models: no evaluated student named ['12x384']" in r.stderr

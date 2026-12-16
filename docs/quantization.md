@@ -402,6 +402,29 @@ bash scripts/slurm/eval_status.sh --study ptq --only L12_D384_x1-none-w8a8ptq
 watch -n 30 bash scripts/slurm/eval_status.sh --job <id> --lines 1   # a running job: its benchmarks so far, and the progress of the current one
 ```
 
+**What the PTQ jobs are doing: `scripts/slurm/ptq_status.sh`** (read-only). Per job (every attempt: a retry has the
+same name and continues where the previous one stopped): its state and run time against its limit; per GPU process,
+its source run and exports (`<format>:<method>`) and the lines `scripts/ptq.py` printed: one per export, when it is
+written (seconds, export check, val fidelity float -> quantized). An export is written whole, at its end: between two
+lines the process is computing (GPTQ ~8.4 s x L^2 per export, ~17.5 s x L^2 with quantized activations: 36 and 75
+minutes at 16 layers). A running job also shows when each log was last written and a last line that is not one of
+these (an error); one that did not complete, the end of its logs. Then its PTQ runs: complete
+(`students/<run>/student.safetensors`, written last; then they can be evaluated) or not.
+
+```bash
+bash scripts/slurm/ptq_status.sh --study ptq --days 1
+watch -n 60 bash scripts/slurm/ptq_status.sh --job <id>    # a running job
+```
+
+**The results so far:** `scripts/raw_scores.py` (columns S = format, Q = PTQ method; `-` = not evaluated yet).
+Its memory columns are those of the row's precision: `weights` and `resident` (all weights + the activation peak)
+shrink with the format; the layer-wise `peak` does not, because the largest activations (the attention scores and
+softmax unfused, the MLP's [N, 4D] tensors fused) are floating point in every format (Google's).
+
+```bash
+python scripts/raw_scores.py --models 12x384,16x384,12x512,16x512 --init teacher --final
+```
+
 **Many evaluations: short jobs on normal nodes.** `--per-node 1 --eval-time 01:00:00` gives one job per student: its
 six benchmarks spread over the node's 4 GPUs, one per GPU (as the floating-point students were evaluated). That is
 ~30-40 minutes, estimated from the measured 1-2 hours of a job of four students; POPE, the longest, takes up to ~30
