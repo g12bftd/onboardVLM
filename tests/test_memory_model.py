@@ -8,37 +8,25 @@ import pytest
 import torch
 from torch import nn
 
-from onboard_vlm.memory_model import Graph, Precision, VitSpec, max_patches, precision, spec_from_student, student_memory, vit_graph
+from onboard_vlm.memory_model import (
+    Graph,
+    Precision,
+    VitSpec,
+    dronet_graph,
+    max_patches,
+    precision,
+    spec_from_student,
+    student_memory,
+    vit_graph,
+)
 
 KiB = 1
 
 
 # ---------------------------------------------------------------------------------------------- the DroNet memory sheet
-def _conv(g: Graph, name: str, inputs, hw: int, ch: int, params: int, macs: int) -> str:
-    w = [g.weight(f"{name}.weight", (params,), 8)] if params else []
-    return g.op(name, "conv", inputs, [(f"{name}.out", (hw, hw, ch), 8)], w, macs=macs)[0]
-
-
 def _dronet_bypass() -> Graph:
-    """The sheet's first table: DroNet with its ResBlock bypass branches, 8-bit, the camera's 324 x 244 frame as input.
-    Each ResBlock's 1 x 1 bypass conv (Conv3 / 6 / 9) also reads the block's second conv output (the sum of the two
-    branches is written by it, as in the sheet, which lists no separate add)."""
-    g = Graph()
-    x = g.input("frame", (244, 324), 8)
-    c1 = _conv(g, "conv1", [x], 100, 32, 800, 8_000_000)
-    p = g.op("pooling", "maxpool", [c1], [("pool.out", (50, 50, 32), 8)])[0]
-    a = _conv(g, "rb1.conv1", [p], 25, 32, 9216, 5_760_000)
-    b = _conv(g, "rb1.conv2", [a], 25, 32, 9216, 5_760_000)
-    r1 = _conv(g, "rb1.conv3", [p, b], 25, 32, 1024, 640_000)
-    a = _conv(g, "rb2.conv4", [r1], 13, 64, 18432, 3_115_008)
-    b = _conv(g, "rb2.conv5", [a], 13, 64, 36864, 6_230_016)
-    r2 = _conv(g, "rb2.conv6", [r1, b], 13, 64, 2048, 346_112)
-    a = _conv(g, "rb3.conv7", [r2], 7, 128, 73728, 3_612_672)
-    b = _conv(g, "rb3.conv8", [a], 7, 128, 147456, 7_225_344)
-    r3 = _conv(g, "rb3.conv9", [r2, b], 7, 128, 8192, 401_408)
-    w = g.weight("fc.weight", (12544,), 8)
-    g.outputs = g.op("fc", "linear", [r3], [("fc.out", (2,), 8)], [w], macs=12544)
-    return g
+    """The sheet's first table: DroNet with its ResBlock bypass branches, 8-bit, the camera's 324 x 244 frame as input."""
+    return dronet_graph(bypass=True)
 
 
 def test_reproduces_dronet_sheet_with_bypass():
@@ -57,15 +45,7 @@ def test_reproduces_dronet_sheet_with_bypass():
 
 def test_reproduces_dronet_sheet_dory_allocator():
     """The sheet's second table: the small network without bypass, 200 x 200 input ("Dory Allocator (B)")."""
-    g = Graph()
-    x = g.input("image", (200, 200), 8)
-    x = _conv(g, "conv1", [x], 100, 4, 100, 1_000_000)
-    x = g.op("pooling", "maxpool", [x], [("pool.out", (50, 50, 4), 8)])[0]
-    for name, hw, ch, params, macs in [("conv1b", 25, 4, 144, 90_000), ("conv2", 25, 4, 144, 90_000), ("conv4", 13, 8, 288, 48_672),
-                                       ("conv5", 13, 8, 576, 97_344), ("conv7", 7, 16, 1152, 56_448), ("conv8", 7, 16, 2304, 112_896)]:
-        x = _conv(g, name, [x], hw, ch, params, macs)
-    w = g.weight("fc.weight", (1568,), 8)
-    g.outputs = g.op("fc", "linear", [x], [("fc.out", (2,), 8)], [w], macs=1568)
+    g = dronet_graph(bypass=False)
     r = g.analyse()
     assert [x["allocated_bytes"] for x in r["rows"]] == [80100, 50000, 12644, 5144, 4140, 3280, 3288, 3872, 2354]
     assert r["peak_bytes"] == 80100 and r["macs"] == 1_496_928  # "80.1k", "1,497k"
@@ -369,3 +349,60 @@ def test_memory_table_script(tmp_path):
         assert all(int(o["allocated_bytes"]) == sum(int(o[k]) for k in ("input_bytes", "output_bytes", "held_bytes", "weight_bytes")) for o in ops)
     md = open(f"{out}.md").read()
     assert "| 3x48 (teacher) |" in md and "## Peak memory allocated (MiB): 280 tokens (2520 patches), attention fused" in md
+
+
+# ---------------------------------------------------------------------------------- the workbook (memory_workbook.py)
+def _workbook_module():
+    import os
+    import sys
+
+    scripts = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "scripts")
+    sys.path.insert(0, scripts)
+    try:
+        import memory_workbook
+    finally:
+        sys.path.remove(scripts)
+    return memory_workbook
+
+
+@pytest.mark.parametrize("attention", ["unfused", "fused"])
+@pytest.mark.parametrize("prec", ["fp", "w8a8", "w4", "w2a8"])
+def test_workbook_expressions_are_the_graph(prec, attention):
+    """Every dimension, bit width, byte count and MAC count of the workbook is an expression of its inputs that gives the
+    graph's own value, at the student's sizes and at the probe's (``symbolic`` raises otherwise)."""
+    mw = _workbook_module()
+    spec = VitSpec(layers=2, hidden=48, heads=2, head_dim=24, mlp=192, pos_rows=10240, out_dim=96)
+    g, tensors, ops = mw.symbolic(spec, prec, 54, attention)
+    assert [t["name"] for t in tensors] == list(g.buffers) and [o["op"].name for o in ops] == [o.name for o in g.ops]
+    assert {t["bits"] for t in tensors} <= {"=" + b for b in mw.PROBE_BITS.values()}
+    with pytest.raises(ValueError, match="per_head"):  # its operations depend on the number of heads
+        mw.symbolic(spec, prec, 54, "per_head")
+
+
+def test_workbook_layout(tmp_path):
+    """The workbook's sheets list the graph's operations in order, with the memory model's values to check against and
+    the DroNet sheet's numbers next to its networks (the values themselves are computed by Excel / LibreOffice)."""
+    from openpyxl import Workbook, load_workbook
+
+    mw = _workbook_module()
+    spec = VitSpec(layers=2, hidden=48, heads=2, head_dim=24, mlp=192, pos_rows=10240, out_dim=96)
+    wb = Workbook()
+    g, tensors, ops = mw.symbolic(spec, "w8a8", 54, "unfused")
+    sheets = [mw.Sheet(wb.create_sheet(n)) for n in ("q ops", "q tensors", "q op IO")]
+    res = mw.write_graph("q", "", g, tensors, ops, *sheets, 1, 1, 1)
+    d, dt, dops = mw.literal(dronet_graph(True))
+    s = mw.Sheet(wb.create_sheet("DroNet bypass"))
+    mw.write_graph("d", "", d, dt, dops, s, s, s, 1, 40, 80, reference=mw.DRONET[True])
+    wb.save(tmp_path / "m.xlsx")
+    wb = load_workbook(tmp_path / "m.xlsx")
+    ws, r0 = wb["q ops"], res["first_op_row"]
+    assert [ws.cell(r0 + k, 2).value for k in range(len(g.ops))] == [o.name for o in g.ops]
+    rows = g.analyse("layer")["rows"]
+    assert [ws.cell(r0 + k, 22).value for k in range(len(rows))] == [x["allocated_bytes"] for x in rows]
+    assert ws.cell(r0, 15).value == f"=L{r0}+N{r0}" and ws.cell(r0, 13).value == f"=L{r0}-J{r0}-K{r0}"
+    assert sum(len(o.inputs) + len(o.outputs) + len(o.weights) for o in g.ops) == sum(
+        1 for r in wb["q op IO"].iter_rows(min_row=4) if r[0].value is not None)
+    sheet = mw.DRONET[True]
+    assert [x[5] for x in sheet["rows"]] == [x["allocated_bytes"] for x in d.analyse("layer")["rows"]]
+    assert [x[5] for x in mw.DRONET[False]["rows"]] == [x["allocated_bytes"] for x in dronet_graph(False).analyse("layer")["rows"]]
+    assert sheet["summary"][10] == sum(x[1] for x in sheet["rows"]) and mw.DRONET[False]["summary"][10] == sum(x[1] for x in mw.DRONET[False]["rows"])

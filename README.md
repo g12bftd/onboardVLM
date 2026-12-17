@@ -259,7 +259,7 @@ RAW_ROOT=/data/raw LMDB_ROOT=/data/lmdb CORPUS_ROOT=/data/corpus WORKERS=32 bash
 pytest
 ```
 
-529 tests, offline (tiny random Gemma 4). Two of them need a GPU and skip without one: PTQ on the GPU, as the jobs
+538 tests, offline (tiny random Gemma 4). Two of them need a GPU and skip without one: PTQ on the GPU, as the jobs
 run it. One needs `lmms-eval` (installed on the cluster) and skips without it. Run the suite on a GPU node once per environment (`docs/setup_cscs.md`). They cover:
 
 * geometry parity with `Gemma4ImageProcessor`;

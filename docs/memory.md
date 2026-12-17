@@ -298,6 +298,12 @@ of a small quantized student: for 2×256 W2A8 it is 10.0 of 11.1 MiB.
 * **Shared weights.** For looped students (2 x 2, 2 x 3) and multiplexing without transforms: the forward hooks see the
   shared modules where the graph reads the shared weights; parameters are the model's own; operations, MACs and the
   layer-wise peak are the unshared student's; the resident peak is lower by exactly the weight bytes not stored.
+* **The workbook** (`scripts/memory_workbook.py`). Every dimension, bit width, byte count and MAC count of the workbook is
+  an expression of its inputs that gives the graph's value, both at the student's sizes and at a probe with all sizes
+  distinct (fp, w8a8, w4, w2a8; unfused and fused attention). Recalculated in LibreOffice, the 16×384 workbook matches
+  `memory_model.py` on every operation (inputs, outputs, held, weights, allocated) and every tensor. Both DroNet tables
+  match the sheet layer by layer. With the inputs changed to width 512, 2187 patches and 4-bit weights, every
+  operation matches the 16×512 W4A8 graph.
 
 ## Commands
 
@@ -305,5 +311,6 @@ of a small quantized student: for 2×256 W2A8 it is 10.0 of 11.1 MiB.
 python scripts/memory_table.py   # all 20 sizes x 16 precisions x 3 attentions at 280 tokens -> $ONBOARD_VLM_OUT/tables/memory_model.{json,csv,md}
 python scripts/memory_table.py --depths 4 --widths 256 --precisions w8a8 --attention unfused --ops --out /tmp/m   # the per-operation table
 python scripts/raw_scores.py     # the results table with the peak and resident columns (--memory_budget, --memory_attention)
+python scripts/memory_workbook.py   # the calculation as an Excel workbook: 16 x 384, BF16 and W8A8, every operation, tensor and weight as formulas, with the DroNet sheet's networks
 python scripts/raw_scores.py --models 12x384,16x384,12x512,16x512 --init teacher --final --memory_attention fused
 ```

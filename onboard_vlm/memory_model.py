@@ -182,6 +182,46 @@ class Graph:
                 "macs": sum(o.macs for o in self.ops), "operations": n}
 
 
+def dronet_graph(bypass: bool = True) -> Graph:
+    """The networks of the DroNet memory sheet, the method's reference (``tests/test_memory_model.py`` checks every
+    number of the sheet; ``scripts/memory_workbook.py`` lays them out next to the students). 8-bit, so a weight's bytes
+    are its parameters. ``bypass``: the sheet's first table, DroNet with its ResBlock bypass branches, the camera's
+    324 x 244 frame as input; each ResBlock's 1 x 1 bypass conv (Conv3 / 6 / 9) also reads the block's second conv
+    output (the sum of the two branches is written by it, as in the sheet, which lists no separate add). Else the
+    sheet's second table ("Dory Allocator"): the small network without bypass, 200 x 200 input."""
+
+    def conv(g: Graph, name: str, inputs: list[str], hw: int, ch: int, params: int, macs: int) -> str:
+        w = [g.weight(f"{name}.weight", (params,), 8)] if params else []
+        return g.op(name, "conv", inputs, [(f"{name}.out", (hw, hw, ch), 8)], w, macs=macs)[0]
+
+    g = Graph()
+    if bypass:
+        x = g.input("frame", (244, 324), 8)
+        c1 = conv(g, "conv1", [x], 100, 32, 800, 8_000_000)
+        p = g.op("pooling", "maxpool", [c1], [("pool.out", (50, 50, 32), 8)])[0]
+        a = conv(g, "rb1.conv1", [p], 25, 32, 9216, 5_760_000)
+        b = conv(g, "rb1.conv2", [a], 25, 32, 9216, 5_760_000)
+        r1 = conv(g, "rb1.conv3", [p, b], 25, 32, 1024, 640_000)
+        a = conv(g, "rb2.conv4", [r1], 13, 64, 18432, 3_115_008)
+        b = conv(g, "rb2.conv5", [a], 13, 64, 36864, 6_230_016)
+        r2 = conv(g, "rb2.conv6", [r1, b], 13, 64, 2048, 346_112)
+        a = conv(g, "rb3.conv7", [r2], 7, 128, 73728, 3_612_672)
+        b = conv(g, "rb3.conv8", [a], 7, 128, 147456, 7_225_344)
+        x = conv(g, "rb3.conv9", [r2, b], 7, 128, 8192, 401_408)
+        fc = 12544
+    else:
+        x = g.input("image", (200, 200), 8)
+        x = conv(g, "conv1", [x], 100, 4, 100, 1_000_000)
+        x = g.op("pooling", "maxpool", [x], [("pool.out", (50, 50, 4), 8)])[0]
+        for name, hw, ch, params, macs in [("conv1b", 25, 4, 144, 90_000), ("conv2", 25, 4, 144, 90_000), ("conv4", 13, 8, 288, 48_672),
+                                           ("conv5", 13, 8, 576, 97_344), ("conv7", 7, 16, 1152, 56_448), ("conv8", 7, 16, 2304, 112_896)]:
+            x = conv(g, name, [x], hw, ch, params, macs)
+        fc = 1568
+    w = g.weight("fc.weight", (fc,), 8)
+    g.outputs = g.op("fc", "linear", [x], [("fc.out", (2,), 8)], [w], macs=fc)
+    return g
+
+
 def _nbytes(shape: Iterable[int], bits: int) -> int:
     n = 1
     for s in shape:
